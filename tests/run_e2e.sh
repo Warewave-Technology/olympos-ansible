@@ -151,7 +151,6 @@ PY
     -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock "$image" >/dev/null
   # "degraded" is fine for a container; wait only until systemd finished starting up.
   vm systemctl is-system-running --wait >/dev/null 2>&1 || true
-  check "$distro: systemd is running in the container" vm systemctl is-system-running
   state="$(vm systemctl is-system-running 2>/dev/null || true)"
   [ "$state" = running ] || [ "$state" = degraded ] || { fail "systemd state is '$state'"; require; }
 
@@ -194,14 +193,25 @@ PY
   require
   check "package version still 0.1.0~rc.4-1" test "$(pkg_version)" = '0.1.0~rc.4-1'
   local n=0
-  until vm journalctl -u olympos-server --no-pager 2>/dev/null | grep -q 'load hmac key' || [ $n -ge 30 ]; do sleep 1; n=$((n + 1)); done
-  check "the service log has 'load hmac key'" bash -c "docker exec $container journalctl -u olympos-server --no-pager | grep -q 'load hmac key'"
+  local journal=""
+  while :; do
+    journal="$(vm journalctl -u olympos-server --no-pager 2>/dev/null || true)"
+    [[ "$journal" == *'load hmac key'* ]] && break
+    [ $n -ge 30 ] && break
+    sleep 1; n=$((n + 1))
+  done
+  [[ "$journal" == *'load hmac key'* ]] && pass "the service log has 'load hmac key'" || fail "the service log has no 'load hmac key'"
   st="$(unit_state)"
   case "$st" in active | activating) pass "unit is $st (active or restarting)";; *) fail "unit is '$st'";; esac
   say "  unit: $(vm systemctl show olympos-server -p ActiveState -p SubState --value | tr '\n' ' ')"
   say "  log:  $(vm journalctl -u olympos-server --no-pager -n 40 | grep 'load hmac key' | tail -1 | cut -c1-200)"
-  goose="$(vm runuser -u postgres -- psql -d olympos -Atc "select to_regclass('goose_db_version')" 2>&1 || true)"
-  say "  goose_db_version in the olympos database: '${goose:-none}'"
+  # The upgrade test needs a migrated database: the service must have run its migrations while it
+  # started (before it failed at "load hmac key"). A psql failure is a test failure.
+  goose="$(vm runuser -u postgres -- psql -d olympos -Atc "select to_regclass('goose_db_version')" 2>&1)" \
+    || { say "  psql: $goose"; goose="(psql failed)"; }
+  say "  goose_db_version in the olympos database: '$goose'"
+  check "the olympos database has goose_db_version (migrations ran before the upgrade)" test "$goose" = goose_db_version
+  require
   # Whatever the service did before it failed, put one table of our own into the database, so the
   # pre-upgrade dump below has something to hold even when no migration ran.
   vm runuser -u postgres -- psql -d olympos -qc "create table if not exists e2e_marker as select 1 as id" >/dev/null
@@ -221,9 +231,7 @@ PY
   check "the dump is 600 olympos:olympos" file_is "$dump" 600 olympos:olympos
   listing="$(vm runuser -u olympos -- pg_restore -l "$dump" 2>&1 || true)"
   check "pg_restore -l reads the dump and lists the table e2e_marker" grep -q 'TABLE .* e2e_marker' <<<"$listing"
-  if [ "${goose:-}" = goose_db_version ]; then
-    check "pg_restore -l lists goose_db_version" grep -q 'goose_db_version' <<<"$listing"
-  fi
+  check "pg_restore -l lists goose_db_version" grep -q 'goose_db_version' <<<"$listing"
   say "  pg_restore -l: $(grep -c . <<<"$listing") lines"
   check "no pre-upgrade dump is left half-written" test -z "$(vm sh -c 'ls /var/lib/olympos/pre-upgrade | grep -v "\.dump$"' || true)"
   st="$(unit_state)"
