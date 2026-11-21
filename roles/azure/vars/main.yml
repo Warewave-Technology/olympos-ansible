@@ -1,0 +1,23 @@
+---
+# Fixed names and ids (DESIGN.md, global constraints). Not inventory variables: role vars win over the
+# inventory, so these cannot be changed by accident.
+olympos_kek_name: olympos-kek
+olympos_hmac_secret_name: olympos-hmac
+olympos_client_secret_name: olympos-oidc-client-secret
+
+# Built-in Azure role definitions.
+olympos_role_crypto_user: 12338af0-0e69-4776-bea7-57ae8d297424       # Key Vault Crypto User (server, on the key)
+olympos_role_secrets_officer: b86a8fe4-44ce-4948-aee5-eccb2c155cd7   # Key Vault Secrets Officer (server and signed-in user, on the vault)
+olympos_role_crypto_officer: 14b46e9e-c2b7-41b4-b07b-48a6ebf60603    # Key Vault Crypto Officer (signed-in user, on the vault)
+
+# Microsoft Graph: only its appId is fixed; role and scope ids are looked up from its service principal.
+olympos_graph_app_id: 00000003-0000-0000-c000-000000000000
+olympos_graph_url: https://graph.microsoft.com/v1.0
+olympos_graph_app_role: User.ReadBasic.All          # application role of the server identity
+olympos_signin_scopes: [openid, profile, email]     # delegated scopes the server requests (internal/server/auth.go)
+
+# appRoleId of the default access role of an enterprise application.
+olympos_default_app_role_id: 00000000-0000-0000-0000-000000000000
+
+# stderr of a call refused for lack of rights (Graph: Authorization_RequestDenied; az ad: Insufficient privileges).
+olympos_az_denied_pattern: "Authorization_RequestDenied|Forbidden|Insufficient privileges"

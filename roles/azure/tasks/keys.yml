@@ -1,0 +1,150 @@
+---
+# The key encryption key olympos-kek and the secrets olympos-hmac and olympos-oidc-client-secret.
+# All three are looked up first; nothing is created when one of them is deleted but recoverable, or when a
+# missing one would sit next to existing Olympos data (a new KEK or HMAC key makes that data unreadable).
+# Existing ones are never touched. The client secret itself is created in entra.yml, once the app exists.
+#
+# Data-plane calls retry only on Forbidden: the signed-in user's new role assignment takes up to a few
+# minutes to reach Key Vault. "Not found" is (KeyNotFound) / (SecretNotFound), exit 3. A vault that does
+# not exist yet (check mode) holds nothing, so it is not asked.
+
+- name: Look up the key olympos-kek
+  ansible.builtin.command:
+    argv: [az, keyvault, key, show, --vault-name, "{{ azure_key_vault_name }}", --name, "{{ olympos_kek_name }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  register: olympos_az_kek_show
+  changed_when: false
+  check_mode: false
+  retries: "{{ olympos_azure_retries }}"
+  delay: "{{ olympos_azure_retry_delay }}"
+  until: olympos_az_kek_show.rc == 0 or 'Forbidden' not in olympos_az_kek_show.stderr
+  failed_when: olympos_az_kek_show.rc != 0 and olympos_az_kek_show.stderr is not search('[(]KeyNotFound[)]')
+  when: not (ansible_check_mode and olympos_kv_new)
+
+# --query id: az would print the secret value otherwise.
+- name: Look up the secrets olympos-hmac and olympos-oidc-client-secret
+  ansible.builtin.command:
+    argv: [az, keyvault, secret, show, --vault-name, "{{ azure_key_vault_name }}", --name, "{{ item }}",
+           --subscription, "{{ azure_subscription_id }}", --query, id, --output, tsv]
+  loop:
+    - "{{ olympos_hmac_secret_name }}"
+    - "{{ olympos_client_secret_name }}"
+  register: olympos_az_secret_show
+  changed_when: false
+  check_mode: false
+  retries: "{{ olympos_azure_retries }}"
+  delay: "{{ olympos_azure_retry_delay }}"
+  until: olympos_az_secret_show.rc == 0 or 'Forbidden' not in olympos_az_secret_show.stderr
+  failed_when: olympos_az_secret_show.rc != 0 and olympos_az_secret_show.stderr is not search('[(]SecretNotFound[)]')
+  when: not (ansible_check_mode and olympos_kv_new)
+
+- name: Record which of them exist
+  ansible.builtin.set_fact:
+    olympos_kek_exists: "{{ olympos_az_kek_show.rc | default(1) == 0 }}"
+    olympos_hmac_exists: "{{ olympos_az_secret_show.results[0].rc | default(1) == 0 }}"
+    olympos_client_secret_exists: "{{ olympos_az_secret_show.results[1].rc | default(1) == 0 }}"
+
+- name: Look for a deleted olympos-kek
+  ansible.builtin.command:
+    argv: [az, keyvault, key, show-deleted, --vault-name, "{{ azure_key_vault_name }}", --name, "{{ olympos_kek_name }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  register: olympos_az_kek_deleted
+  changed_when: false
+  check_mode: false
+  retries: "{{ olympos_azure_retries }}"
+  delay: "{{ olympos_azure_retry_delay }}"
+  until: olympos_az_kek_deleted.rc == 0 or 'Forbidden' not in olympos_az_kek_deleted.stderr
+  failed_when: olympos_az_kek_deleted.rc != 0 and olympos_az_kek_deleted.stderr is not search('[(]KeyNotFound[)]')
+  when: not (ansible_check_mode and olympos_kv_new) and not olympos_kek_exists
+
+- name: Look for deleted secrets
+  ansible.builtin.command:
+    argv: [az, keyvault, secret, show-deleted, --vault-name, "{{ azure_key_vault_name }}", --name, "{{ item.item }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  loop: "{{ olympos_az_secret_show.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  register: olympos_az_secret_deleted
+  changed_when: false
+  check_mode: false
+  retries: "{{ olympos_azure_retries }}"
+  delay: "{{ olympos_azure_retry_delay }}"
+  until: olympos_az_secret_deleted.rc == 0 or 'Forbidden' not in olympos_az_secret_deleted.stderr
+  failed_when: olympos_az_secret_deleted.rc != 0 and olympos_az_secret_deleted.stderr is not search('[(]SecretNotFound[)]')
+  when: item is not skipped and item.rc != 0
+
+- name: Stop when olympos-kek or a secret is deleted but recoverable
+  ansible.builtin.fail:
+    msg: >-
+      {{ olympos_recoverable | join(', ') }} in {{ azure_key_vault_name }} {{ 'is' if olympos_recoverable | length == 1
+      else 'are' }} deleted but recoverable. The playbook never creates a new one over it: existing Olympos data
+      needs the original. Recover it, then run the playbook again:
+      {{ olympos_recover_commands | join(' ; ') }}
+  vars:
+    olympos_recoverable: >-
+      {{ ([olympos_kek_name] if olympos_az_kek_deleted.rc | default(1) == 0 else [])
+         + (olympos_az_secret_deleted.results | selectattr('rc', 'defined') | selectattr('rc', 'equalto', 0)
+            | map(attribute='item') | map(attribute='item') | list) }}
+    olympos_recover_commands: >-
+      {{ (['az keyvault key recover --vault-name ' ~ azure_key_vault_name ~ ' --name ' ~ olympos_kek_name
+           ~ ' --subscription ' ~ azure_subscription_id] if olympos_az_kek_deleted.rc | default(1) == 0 else [])
+         + (olympos_recoverable | reject('equalto', olympos_kek_name)
+            | map('regex_replace', '^', 'az keyvault secret recover --vault-name ' ~ azure_key_vault_name ~ ' --name ')
+            | map('regex_replace', '$', ' --subscription ' ~ azure_subscription_id) | list) }}
+  when: olympos_recoverable | length > 0
+
+# The constraint covers all three: none of them is created next to existing data.
+- name: Stop when a key or secret is missing but the VM already has Olympos data
+  ansible.builtin.fail:
+    msg: >-
+      {{ olympos_missing | join(', ') }} {{ 'is' if olympos_missing | length == 1 else 'are' }} missing from
+      {{ azure_key_vault_name }}, but the VM already has Olympos data (table goose_db_version in the database
+      olympos). New keys would make that data unreadable, so the playbook does not create them. Restore the
+      original {{ olympos_missing | join(', ') }} into {{ azure_key_vault_name }} (or point azure_key_vault_name at
+      the vault that holds them), then run the playbook again.
+  vars:
+    olympos_missing: >-
+      {{ ([olympos_kek_name] if not olympos_kek_exists else [])
+         + ([olympos_hmac_secret_name] if not olympos_hmac_exists else [])
+         + ([olympos_client_secret_name] if not olympos_client_secret_exists else []) }}
+  when: olympos_db_has_data | bool and olympos_missing | length > 0
+
+- name: Create the key olympos-kek (RSA 3072, wrapKey/unwrapKey)
+  ansible.builtin.command:
+    argv: [az, keyvault, key, create, --vault-name, "{{ azure_key_vault_name }}", --name, "{{ olympos_kek_name }}",
+           --kty, RSA, --size, "3072", --ops, wrapKey, unwrapKey,
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  changed_when: true
+  register: olympos_az_kek_create
+  retries: "{{ olympos_azure_retries }}"
+  delay: "{{ olympos_azure_retry_delay }}"
+  until: olympos_az_kek_create.rc | default(0) == 0 or 'Forbidden' not in olympos_az_kek_create.stderr | default('')
+  when: not olympos_kek_exists
+
+# The value is generated and handed to az on stdin (--file /dev/stdin): it is never in a process argument,
+# a file or the task output. printf is a bash builtin, so it starts no process either.
+- name: Create the secret olympos-hmac (random 32 bytes, hex)
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      value="$(openssl rand -hex 32)"
+      [[ "$value" =~ ^[0-9a-f]{64}$ ]]
+      printf '%s' "$value" | az keyvault secret set --vault-name {{ azure_key_vault_name | quote }} \
+        --name {{ olympos_hmac_secret_name | quote }} --file /dev/stdin \
+        --subscription {{ azure_subscription_id | quote }} --output none
+    executable: /bin/bash
+  changed_when: olympos_az_hmac_set.rc | default(0) == 0
+  register: olympos_az_hmac_set
+  no_log: true
+  failed_when: false
+  retries: "{{ olympos_azure_retries }}"
+  delay: "{{ olympos_azure_retry_delay }}"
+  until: olympos_az_hmac_set.rc | default(0) == 0 or 'Forbidden' not in olympos_az_hmac_set.stderr | default('')
+  when: not olympos_hmac_exists
+
+- name: Stop when olympos-hmac could not be stored
+  ansible.builtin.fail:
+    msg: >-
+      Creating olympos-hmac in {{ azure_key_vault_name }} failed (exit code {{ olympos_az_hmac_set.rc }}):
+      {{ olympos_az_hmac_set.stderr | default('') | trim }}
+  when: olympos_az_hmac_set.rc | default(0) != 0

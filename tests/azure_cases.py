@@ -70,7 +70,8 @@ def read_log(path):
 SECRET_TASK_MARKERS = [
     (re.compile(r"credential reset(?![^\n]*--cert)"), "creates the Entra client secret"),
     (re.compile(r"openssl rand"), "generates the HMAC key"),
-    (re.compile(r"olympos_sp_cert_path"), "reads the service principal PEM"),
+    # identity.yml names the PEM path olympos_sp_pem only in the task that reads the PEM.
+    (re.compile(r"olympos_sp_pem"), "reads the service principal PEM"),
 ]
 
 
@@ -87,7 +88,6 @@ def static_no_log_check():
         for part in parts:
             for rx, why in SECRET_TASK_MARKERS:
                 if rx.search(part):
-                    # Tasks that only *mention* the PEM path in an assert/stat are not exempt either.
                     seen += 1
                     if not re.search(r"(?m)^\s+no_log: true\s*$", part):
                         name = re.search(r"- name: (.*)", part)

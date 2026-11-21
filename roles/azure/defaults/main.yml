@@ -4,3 +4,13 @@
 olympos_azure_vm: true
 # Resource group of the Azure VM; defaults to the group of the other resources.
 azure_vm_resource_group: "{{ azure_resource_group }}"
+# Client ID (appId) of the Entra sign-in app; when set it wins over azure_app_name.
+azure_app_client_id: ""
+
+# Lifetime of the Entra client secret the playbook creates (only when olympos-oidc-client-secret is absent).
+olympos_client_secret_years: 2
+
+# Key Vault data-plane calls retry while a new role assignment propagates (only on Forbidden), and role or
+# Graph assignments retry while a new identity propagates: 20 x 15 s is about five minutes.
+olympos_azure_retries: 20
+olympos_azure_retry_delay: 15

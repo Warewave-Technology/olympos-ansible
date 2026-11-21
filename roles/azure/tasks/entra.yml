@@ -1,0 +1,131 @@
+---
+# The Entra sign-in app, its enterprise application (service principal) and the client secret.
+# A new app is single-tenant. An adopted app (found by name, or pinned by azure_app_client_id) only gets
+# additive changes: the redirect URI is added to the existing ones, ID token issuance is turned on, the
+# delegated Graph scopes openid, profile and email are added. No URI, permission or credential is removed.
+# The app gets no Graph application permission; the server's identity holds User.ReadBasic.All (graph.yml).
+
+- name: Create the Entra sign-in app
+  ansible.builtin.command:
+    argv: [az, ad, app, create, --display-name, "{{ azure_app_name }}", --sign-in-audience, AzureADMyOrg, --output, json]
+  changed_when: true
+  register: olympos_az_app_create
+  when: olympos_app_matches | length == 0
+
+- name: Record the sign-in app
+  ansible.builtin.set_fact:
+    olympos_app: >-
+      {{ olympos_app_matches[0] if olympos_app_matches | length > 0
+         else (olympos_az_app_create.stdout | default('{}', true) | from_json) }}
+
+- name: Record what the sign-in app lacks
+  ansible.builtin.set_fact:
+    olympos_app_client_id: "{{ olympos_app.appId | default('') }}"
+    olympos_app_redirect_uris: "{{ olympos_app.web.redirectUris | default([], true) }}"
+    olympos_app_missing_scope_ids: >-
+      {{ olympos_graph_scope_ids | difference(olympos_app.requiredResourceAccess | default([], true)
+         | selectattr('resourceAppId', 'equalto', olympos_graph_app_id) | map(attribute='resourceAccess') | flatten
+         | selectattr('type', 'equalto', 'Scope') | map(attribute='id') | list) }}
+
+- name: Add the redirect URI to the sign-in app (existing URIs stay)
+  ansible.builtin.command:
+    argv: "{{ ['az', 'ad', 'app', 'update', '--id', olympos_app_client_id, '--web-redirect-uris']
+              + olympos_app_redirect_uris + [olympos_redirect_uri] }}"
+  changed_when: true
+  when: olympos_app_client_id | length > 0 and olympos_redirect_uri not in olympos_app_redirect_uris
+
+- name: Turn on ID token issuance for the sign-in app
+  ansible.builtin.command:
+    argv: [az, ad, app, update, --id, "{{ olympos_app_client_id }}", --enable-id-token-issuance, "true"]
+  changed_when: true
+  when:
+    - olympos_app_client_id | length > 0
+    - not (olympos_app.web.implicitGrantSettings.enableIdTokenIssuance | default(false, true))
+
+- name: Add the delegated Graph scopes openid, profile and email to the sign-in app
+  ansible.builtin.command:
+    argv: "{{ ['az', 'ad', 'app', 'permission', 'add', '--id', olympos_app_client_id, '--api', olympos_graph_app_id,
+               '--api-permissions'] + olympos_app_missing_scope_ids | map('regex_replace', '$', '=Scope') | list }}"
+  changed_when: true
+  when: olympos_app_client_id | length > 0 and olympos_app_missing_scope_ids | length > 0
+
+- name: Look up the enterprise application of the sign-in app
+  ansible.builtin.command:
+    argv: [az, ad, sp, list, --filter, "appId eq '{{ olympos_app_client_id }}'", --output, json]
+  register: olympos_az_app_sp_list
+  changed_when: false
+  check_mode: false
+  when: olympos_app_client_id | length > 0
+
+- name: Create the enterprise application of the sign-in app
+  ansible.builtin.command:
+    argv: [az, ad, sp, create, --id, "{{ olympos_app_client_id }}", --output, json]
+  changed_when: true
+  register: olympos_az_app_sp_create
+  when: olympos_app_client_id | length > 0 and olympos_az_app_sp_list.stdout | from_json | length == 0
+
+- name: Record the enterprise application
+  ansible.builtin.set_fact:
+    olympos_app_sp: >-
+      {{ ((olympos_az_app_sp_list.stdout | default('[]', true) | from_json)
+          + [olympos_az_app_sp_create.stdout | default('{}', true) | from_json])[0] }}
+
+- name: Require assignment on the enterprise application
+  ansible.builtin.command:
+    argv: [az, ad, sp, update, --id, "{{ olympos_app_sp.id }}", --set, appRoleAssignmentRequired=true]
+  changed_when: true
+  when: olympos_app_sp.id is defined and not (olympos_app_sp.appRoleAssignmentRequired | default(false, true))
+
+- name: List the users assigned to the enterprise application
+  ansible.builtin.command:
+    argv: [az, rest, --method, get, --url, "{{ olympos_graph_url }}/servicePrincipals/{{ olympos_app_sp.id }}/appRoleAssignedTo",
+           --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_app_assigned
+  changed_when: false
+  check_mode: false
+  when: olympos_app_sp.id is defined
+
+# Default access (appRoleId 00000000-…); Graph refuses a second identical assignment, which counts as done.
+- name: Assign the admins to the enterprise application
+  ansible.builtin.command:
+    argv: [az, rest, --method, post, --url, "{{ olympos_graph_url }}/servicePrincipals/{{ olympos_app_sp.id }}/appRoleAssignedTo",
+           --body, "{{ {'principalId': item, 'resourceId': olympos_app_sp.id, 'appRoleId': olympos_default_app_role_id} | to_json }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  changed_when: olympos_az_admin_assign.rc | default(0) == 0
+  loop: >-
+    {{ olympos_admin_object_ids | difference((olympos_az_app_assigned.stdout | from_json).value
+       | map(attribute='principalId') | list) if olympos_app_sp.id is defined else [] }}
+  register: olympos_az_admin_assign
+  failed_when: >-
+    olympos_az_admin_assign.rc | default(0) != 0
+    and 'already exists' not in olympos_az_admin_assign.stderr | default('')
+
+# The value goes from az ad straight into az keyvault on stdin: never in a process argument, a file or the
+# task output. Captured in a shell variable first so a failed reset cannot store an empty secret.
+- name: Create the client secret and store it as olympos-oidc-client-secret
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      secret="$(az ad app credential reset --id {{ olympos_app_client_id | quote }} --append \
+        --display-name olympos --years {{ olympos_client_secret_years | quote }} --query password --output tsv)"
+      [ -n "$secret" ]
+      printf '%s' "$secret" | az keyvault secret set --vault-name {{ azure_key_vault_name | quote }} \
+        --name {{ olympos_client_secret_name | quote }} --file /dev/stdin \
+        --subscription {{ azure_subscription_id | quote }} --output none
+    executable: /bin/bash
+  changed_when: olympos_az_client_secret.rc | default(0) == 0
+  register: olympos_az_client_secret
+  no_log: true
+  failed_when: false
+  when: olympos_app_client_id | length > 0 and not olympos_client_secret_exists
+
+- name: Stop when the client secret could not be stored
+  ansible.builtin.fail:
+    msg: >-
+      Creating the client secret of {{ olympos_app_client_id }} or storing it as {{ olympos_client_secret_name }} in
+      {{ azure_key_vault_name }} failed (exit code {{ olympos_az_client_secret.rc }}):
+      {{ olympos_az_client_secret.stderr | default('') | regex_replace('(?m)^WARNING: The output includes credentials.*$', '') | trim }}.
+      If the app now has an unused client secret named olympos, delete it
+      (az ad app credential list --id {{ olympos_app_client_id }}; az ad app credential delete --id
+      {{ olympos_app_client_id }} --key-id <keyId>), then run the playbook again.
+  when: olympos_az_client_secret.rc | default(0) != 0

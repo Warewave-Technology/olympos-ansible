@@ -21,4 +21,5 @@
         dest: "{{ azure_only_facts_file }}"
         mode: "0600"
       check_mode: false
+      changed_when: false  # test plumbing, not a change the role made
       when: azure_only_facts_file is defined

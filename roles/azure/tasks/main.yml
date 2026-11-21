@@ -1,3 +1,221 @@
 ---
-- name: Placeholder until the azure role is implemented
-  ansible.builtin.meta: noop
+# Azure resources of one Olympos server (DESIGN.md › Goals), each created only when it is missing.
+# Existing objects are verified and never changed, except the additive changes entra.yml makes to an
+# adopted Entra app. Nothing is ever rotated: the KEK, olympos-hmac and the client secret are created only
+# when absent (keys.yml).
+#
+# Every task runs on the control node with the owner's az session (delegate_to: localhost), so the facts
+# land on the VM host for play 3. No az login/logout/account set: each call passes --subscription where
+# the command takes one. The read-only checks in this file come first, so a stop here changes nothing.
+#
+# Check mode (--check) runs every read and skips every write; objects that do not exist yet are reported
+# by the skipped "Create ..." tasks.
+- name: Create or verify the Azure resources of the Olympos server
+  delegate_to: localhost
+  become: false
+  block:
+    - name: Stop when a required variable is missing
+      ansible.builtin.assert:
+        that: (lookup('ansible.builtin.vars', item, default='') | string | trim) != ''
+        fail_msg: "{{ item }} must be set in the inventory (see inventory/example.yml)."
+        quiet: true
+      loop: >-
+        {{ ['azure_subscription_id', 'azure_tenant_id', 'azure_resource_group', 'azure_location',
+            'azure_key_vault_name', 'olympos_public_url']
+           + (['azure_identity_name', 'azure_vm_name', 'azure_vm_resource_group'] if olympos_azure_vm | bool
+              else ['azure_sp_name', 'olympos_sp_cert_path'])
+           + ([] if azure_app_client_id | length > 0 else ['azure_app_name']) }}
+
+    - name: Stop when olympos_public_url is not an https URL
+      ansible.builtin.assert:
+        that: olympos_public_url is match('https://[^/]+')
+        fail_msg: "olympos_public_url must be the https URL of the UI, e.g. https://olympos.example.com (got {{ olympos_public_url }})."
+        quiet: true
+
+    - name: Stop when olympos_admin_object_ids is not a list of object IDs
+      ansible.builtin.assert:
+        that:
+          - olympos_admin_object_ids is defined
+          - olympos_admin_object_ids is sequence
+          - olympos_admin_object_ids is not string
+          - olympos_admin_object_ids | length > 0
+        fail_msg: >-
+          olympos_admin_object_ids must list at least one Entra object ID (the admins are assigned to the
+          enterprise application and become bootstrapAdmins).
+        quiet: true
+
+    - name: Stop when it is unknown whether the VM has Olympos data
+      ansible.builtin.assert:
+        that: olympos_db_has_data is defined
+        fail_msg: >-
+          olympos_db_has_data is set by the first play of site.yml (does the database olympos on the VM have
+          tables?). Run the whole playbook instead of the azure role alone.
+        quiet: true
+
+    - name: Work out the values used below
+      ansible.builtin.set_fact:
+        olympos_redirect_uri: "{{ olympos_public_url | regex_replace('/+$', '') }}/auth/callback"
+        olympos_kv_name: "{{ azure_key_vault_name }}"
+        olympos_app_pinned: "{{ azure_app_client_id | length > 0 }}"
+
+    - name: Read the tenant of the subscription
+      ansible.builtin.command:
+        argv: [az, account, show, --subscription, "{{ azure_subscription_id }}", --query, tenantId, --output, tsv]
+      register: olympos_az_sub_tenant
+      changed_when: false
+      check_mode: false
+
+    # az ad and az rest take no --subscription for Microsoft Graph: they act on the tenant of the default
+    # subscription of the az session. This is the one call without --subscription; it only reads which
+    # tenant that is.
+    - name: Read the tenant az ad and az rest act on
+      ansible.builtin.command:
+        argv: [az, account, show, --query, tenantId, --output, tsv]
+      register: olympos_az_default_tenant
+      changed_when: false
+      check_mode: false
+
+    - name: Stop when the subscription is not in azure_tenant_id
+      ansible.builtin.assert:
+        that: olympos_az_sub_tenant.stdout | trim == azure_tenant_id
+        fail_msg: >-
+          azure_tenant_id is {{ azure_tenant_id }}, but subscription {{ azure_subscription_id }} belongs to
+          tenant {{ olympos_az_sub_tenant.stdout | trim }}. Fix azure_tenant_id or azure_subscription_id.
+        quiet: true
+
+    - name: Stop when az ad would act on another tenant
+      ansible.builtin.assert:
+        that: olympos_az_default_tenant.stdout | trim == azure_tenant_id
+        fail_msg: >-
+          az ad and az rest use the tenant of your default subscription ({{ olympos_az_default_tenant.stdout | trim }}),
+          not azure_tenant_id ({{ azure_tenant_id }}), and they have no --subscription option for Microsoft Graph.
+          The playbook never changes your az session: make a subscription of tenant {{ azure_tenant_id }} the
+          default yourself (az account set --subscription {{ azure_subscription_id }}), then run it again.
+        quiet: true
+
+    - name: Record the tenant
+      ansible.builtin.set_fact:
+        olympos_tenant_id: "{{ azure_tenant_id }}"
+
+    - name: Read the object ID of the signed-in user
+      ansible.builtin.command:
+        argv: [az, ad, signed-in-user, show, --query, id, --output, tsv]
+      register: olympos_az_user
+      changed_when: false
+      check_mode: false
+
+    - name: Look up the Microsoft Graph service principal
+      ansible.builtin.command:
+        argv: [az, ad, sp, list, --filter, "appId eq '{{ olympos_graph_app_id }}'", --output, json]
+      register: olympos_az_graph_sp
+      changed_when: false
+      check_mode: false
+
+    - name: Record the Graph app role and delegated scope ids
+      ansible.builtin.set_fact:
+        olympos_signed_in_user_id: "{{ olympos_az_user.stdout | trim }}"
+        olympos_graph_sp: "{{ olympos_graph_sp_found }}"
+        olympos_graph_role_id: >-
+          {{ (olympos_graph_sp_found.appRoles | default([]) | selectattr('value', 'equalto', olympos_graph_app_role)
+              | map(attribute='id') | list + [''])[0] }}
+        olympos_graph_scope_ids: >-
+          {{ olympos_graph_sp_found.oauth2PermissionScopes | default([])
+             | selectattr('value', 'in', olympos_signin_scopes) | map(attribute='id') | list }}
+      vars:
+        olympos_graph_sp_found: "{{ (olympos_az_graph_sp.stdout | from_json + [{}])[0] }}"
+
+    - name: Stop when the Graph role or scopes cannot be found
+      ansible.builtin.assert:
+        that:
+          - olympos_graph_sp.id is defined
+          - olympos_graph_role_id | length > 0
+          - olympos_graph_scope_ids | length == olympos_signin_scopes | length
+        fail_msg: >-
+          Could not find the Microsoft Graph service principal ({{ olympos_graph_app_id }}) with the app role
+          {{ olympos_graph_app_role }} and the delegated scopes {{ olympos_signin_scopes | join(', ') }} in
+          tenant {{ azure_tenant_id }} (az ad sp list --filter "appId eq '{{ olympos_graph_app_id }}'").
+        quiet: true
+
+    - name: Look up the Entra sign-in app
+      ansible.builtin.command:
+        argv: >-
+          {{ ['az', 'ad', 'app', 'list']
+             + (['--app-id', azure_app_client_id] if olympos_app_pinned else ['--display-name', azure_app_name])
+             + ['--output', 'json'] }}
+      register: olympos_az_app_list
+      changed_when: false
+      check_mode: false
+
+    # --display-name matches by prefix, so only exact names count.
+    - name: Record the matching sign-in apps
+      ansible.builtin.set_fact:
+        olympos_app_matches: >-
+          {{ olympos_az_app_list.stdout | from_json if olympos_app_pinned
+             else olympos_az_app_list.stdout | from_json | selectattr('displayName', 'equalto', azure_app_name) | list }}
+
+    - name: Stop when the pinned sign-in app does not exist
+      ansible.builtin.fail:
+        msg: >-
+          No Entra app registration has the client ID {{ azure_app_client_id }} (azure_app_client_id) in tenant
+          {{ azure_tenant_id }}. Fix azure_app_client_id, or remove it to find or create the app by azure_app_name.
+      when: olympos_app_pinned and olympos_app_matches | length != 1
+
+    - name: Stop when several sign-in apps have the name
+      ansible.builtin.fail:
+        msg: >-
+          {{ olympos_app_matches | length }} Entra app registrations are named '{{ azure_app_name }}' (client IDs
+          {{ olympos_app_matches | map(attribute='appId') | join(', ') }}). Set azure_app_client_id in the inventory
+          to the client ID of the one to use.
+      when: not olympos_app_pinned and olympos_app_matches | length > 1
+
+    - name: Look up the server's app registration (VM outside Azure)
+      ansible.builtin.command:
+        argv: [az, ad, app, list, --display-name, "{{ azure_sp_name }}", --output, json]
+      register: olympos_az_sp_app_list
+      changed_when: false
+      check_mode: false
+      when: not olympos_azure_vm | bool
+
+    - name: Record the matching server app registrations
+      ansible.builtin.set_fact:
+        olympos_sp_app_matches: "{{ olympos_az_sp_app_list.stdout | from_json | selectattr('displayName', 'equalto', azure_sp_name) | list }}"
+      when: not olympos_azure_vm | bool
+
+    - name: Stop when several server app registrations have the name
+      ansible.builtin.fail:
+        msg: >-
+          {{ olympos_sp_app_matches | length }} Entra app registrations are named '{{ azure_sp_name }}' (client IDs
+          {{ olympos_sp_app_matches | map(attribute='appId') | join(', ') }}). Choose another azure_sp_name, or
+          rename all but one of them.
+      when: not olympos_azure_vm | bool and olympos_sp_app_matches | length > 1
+
+    - name: Check the service principal certificate file
+      ansible.builtin.stat:
+        path: "{{ olympos_sp_cert_path | expanduser }}"
+        get_checksum: false
+      register: olympos_sp_cert_stat
+      when: not olympos_azure_vm | bool
+
+    - name: Stop when the service principal certificate file is missing
+      ansible.builtin.assert:
+        that: olympos_sp_cert_stat.stat.exists and olympos_sp_cert_stat.stat.isreg
+        fail_msg: >-
+          olympos_sp_cert_path ({{ olympos_sp_cert_path }}) is not a file on the control node. It must be a PEM
+          with the service principal's certificate and private key.
+        quiet: true
+      when: not olympos_azure_vm | bool
+
+    - name: Key Vault
+      ansible.builtin.import_tasks: vault.yml
+
+    - name: Key encryption key and secrets
+      ansible.builtin.import_tasks: keys.yml
+
+    - name: Server identity
+      ansible.builtin.import_tasks: identity.yml
+
+    - name: Entra sign-in app
+      ansible.builtin.import_tasks: entra.yml
+
+    - name: Role assignments, Graph app role and admin consent
+      ansible.builtin.import_tasks: graph.yml

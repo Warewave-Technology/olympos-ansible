@@ -1,0 +1,125 @@
+---
+# Key Vault: an existing vault is only checked (RBAC, soft delete, purge protection; read-only). A missing
+# one is created with the settings of deploy/bicep/keyvault.bicep. The signed-in user then gets
+# Key Vault Crypto Officer and Secrets Officer on it, because RBAC gives the creator no data-plane rights.
+
+# Without --resource-group, az finds the vault in any group of the subscription and reports a missing one
+# as "The Vault '<name>' not found within subscription." (exit 1).
+- name: Look up the Key Vault
+  ansible.builtin.command:
+    argv: [az, keyvault, show, --name, "{{ azure_key_vault_name }}", --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_kv_show
+  changed_when: false
+  check_mode: false
+  failed_when: >-
+    olympos_az_kv_show.rc != 0
+    and olympos_az_kv_show.stderr is not search('not found within subscription|[(]ResourceNotFound[)]')
+
+- name: Record whether the vault exists
+  ansible.builtin.set_fact:
+    olympos_kv_new: "{{ olympos_az_kv_show.rc != 0 }}"
+    olympos_kv: "{{ olympos_az_kv_show.stdout | from_json if olympos_az_kv_show.rc == 0 else {} }}"
+
+- name: Stop when the existing vault lacks RBAC, soft delete or purge protection
+  ansible.builtin.fail:
+    msg: >-
+      {{ olympos_kv_problems | join(' ') }} The playbook never changes an existing vault: fix it yourself, or
+      choose another azure_key_vault_name.
+  vars:
+    olympos_kv_props: "{{ olympos_kv.properties | default({}) }}"
+    olympos_kv_problems: >-
+      {{ ([] if olympos_kv_props.enableRbacAuthorization | default(false) else
+          ['RBAC authorization is off on ' ~ azure_key_vault_name ~ ': az keyvault update --name ' ~ azure_key_vault_name
+           ~ ' --enable-rbac-authorization true --subscription ' ~ azure_subscription_id
+           ~ ' (its access policies stop applying, so give the users of the vault RBAC roles first).'])
+         + ([] if olympos_kv_props.enableSoftDelete | default(false) else
+          ['soft delete is off on ' ~ azure_key_vault_name ~ ': az resource update --ids ' ~ olympos_kv.id | default('')
+           ~ ' --set properties.enableSoftDelete=true.'])
+         + ([] if olympos_kv_props.enablePurgeProtection | default(false) else
+          ['purge protection is off on ' ~ azure_key_vault_name ~ ': az keyvault update --name ' ~ azure_key_vault_name
+           ~ ' --enable-purge-protection true --subscription ' ~ azure_subscription_id
+           ~ ' (irreversible; Olympos data and its own backups are unreadable without the key olympos-kek).']) }}
+  when: not olympos_kv_new and olympos_kv_problems | length > 0
+
+- name: List deleted Key Vaults
+  ansible.builtin.command:
+    argv: [az, keyvault, list-deleted, --resource-type, vault, --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_kv_deleted
+  changed_when: false
+  check_mode: false
+  when: olympos_kv_new
+
+- name: Stop when a deleted vault with that name can be recovered
+  ansible.builtin.fail:
+    msg: >-
+      A deleted Key Vault named {{ azure_key_vault_name }} still exists (soft delete), so the name cannot be used
+      for a new vault. If it held the Olympos keys, recover it:
+      az keyvault recover --name {{ azure_key_vault_name }} --subscription {{ azure_subscription_id }}
+      and run the playbook again; otherwise choose another azure_key_vault_name.
+  when:
+    - olympos_kv_new
+    - azure_key_vault_name | lower in (olympos_az_kv_deleted.stdout | from_json | map(attribute='name') | map('lower') | list)
+
+- name: Look up the resource group
+  ansible.builtin.command:
+    argv: [az, group, show, --name, "{{ azure_resource_group }}", --subscription, "{{ azure_subscription_id }}", --output, none]
+  register: olympos_az_rg_show
+  changed_when: false
+  check_mode: false
+  failed_when: olympos_az_rg_show.rc != 0 and olympos_az_rg_show.stderr is not search('[(]ResourceGroupNotFound[)]')
+
+- name: Create the resource group
+  ansible.builtin.command:
+    argv: [az, group, create, --name, "{{ azure_resource_group }}", --location, "{{ azure_location }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  changed_when: true
+  when: olympos_az_rg_show.rc != 0
+
+- name: Create the Key Vault (RBAC, purge protection, 90 days soft delete, premium)
+  ansible.builtin.command:
+    argv: [az, keyvault, create, --name, "{{ azure_key_vault_name }}", --resource-group, "{{ azure_resource_group }}",
+           --location, "{{ azure_location }}", --sku, premium, --enable-rbac-authorization, "true",
+           --enable-purge-protection, "true", --retention-days, "90",
+           --subscription, "{{ azure_subscription_id }}", --output, json]
+  changed_when: true
+  register: olympos_az_kv_create
+  when: olympos_kv_new
+
+# In check mode a new vault is not created; its id is the one Azure would give it.
+- name: Record the vault id and URI
+  ansible.builtin.set_fact:
+    olympos_kv_id: "{{ olympos_kv_found.id | default(olympos_kv_planned_id) }}"
+    olympos_kv_uri: "{{ olympos_kv_found.properties.vaultUri | default('https://' ~ azure_key_vault_name ~ '.vault.azure.net/') }}"
+  vars:
+    olympos_kv_found: >-
+      {{ olympos_az_kv_create.stdout | from_json
+         if olympos_kv_new and olympos_az_kv_create.stdout | default('') | length > 0 else olympos_kv }}
+    olympos_kv_planned_id: >-
+      /subscriptions/{{ azure_subscription_id }}/resourceGroups/{{ azure_resource_group
+      }}/providers/Microsoft.KeyVault/vaults/{{ azure_key_vault_name }}
+
+# A vault that does not exist yet (check mode) has no assignments to list.
+- name: List the signed-in user's data-plane roles on the vault
+  ansible.builtin.command:
+    argv: [az, role, assignment, list, --scope, "{{ olympos_kv_id }}", --role, "{{ item }}", --include-inherited,
+           --subscription, "{{ azure_subscription_id }}", --output, json]
+  loop:
+    - "{{ olympos_role_crypto_officer }}"
+    - "{{ olympos_role_secrets_officer }}"
+  register: olympos_az_user_roles
+  changed_when: false
+  check_mode: false
+  when: not (ansible_check_mode and olympos_kv_new)
+
+- name: Give the signed-in user Key Vault Crypto Officer and Secrets Officer on the vault
+  ansible.builtin.command:
+    argv: [az, role, assignment, create, --assignee-object-id, "{{ olympos_signed_in_user_id }}",
+           --assignee-principal-type, User, --role, "{{ item.item }}", --scope, "{{ olympos_kv_id }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  changed_when: true
+  loop: "{{ olympos_az_user_roles.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: >-
+    item is skipped
+    or item.stdout | from_json | selectattr('principalId', 'equalto', olympos_signed_in_user_id) | list | length == 0

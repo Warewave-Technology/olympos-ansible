@@ -1,0 +1,156 @@
+---
+# What the server's identity may do, as in deploy/bicep/keyvault.bicep: Key Vault Crypto User on the key
+# olympos-kek and Key Vault Secrets Officer on the vault. Then the Microsoft Graph app role
+# User.ReadBasic.All for the server's identity, and tenant-wide admin consent for the sign-in app's delegated
+# scopes. Those two need an Entra admin role; without it the run continues and prints the command to hand
+# to an admin.
+
+- name: Record the server's role assignment targets
+  ansible.builtin.set_fact:
+    olympos_server_roles:
+      - role: "{{ olympos_role_crypto_user }}"
+        scope: "{{ olympos_kv_id }}/keys/{{ olympos_kek_name }}"
+        # In check mode a key or vault that does not exist yet has no assignments to list.
+        pending: "{{ ansible_check_mode and (olympos_kv_new or not olympos_kek_exists) }}"
+      - role: "{{ olympos_role_secrets_officer }}"
+        scope: "{{ olympos_kv_id }}"
+        pending: "{{ ansible_check_mode and olympos_kv_new }}"
+
+- name: List the server identity's roles on the key and the vault
+  ansible.builtin.command:
+    argv: [az, role, assignment, list, --scope, "{{ item.scope }}", --role, "{{ item.role }}", --include-inherited,
+           --subscription, "{{ azure_subscription_id }}", --output, json]
+  loop: "{{ olympos_server_roles }}"
+  loop_control:
+    label: "{{ item.role }} on {{ item.scope }}"
+  register: olympos_az_server_roles
+  changed_when: false
+  check_mode: false
+  when: olympos_server_principal_id | length > 0 and not item.pending | bool
+
+# --assignee-object-id with a principal type skips the Graph lookup, which may not see a new identity yet;
+# ARM itself can still answer PrincipalNotFound for a minute or two.
+- name: Give the server identity Crypto User on the key and Secrets Officer on the vault
+  ansible.builtin.command:
+    argv: [az, role, assignment, create, --assignee-object-id, "{{ olympos_server_principal_id }}",
+           --assignee-principal-type, ServicePrincipal, --role, "{{ item.item.role }}", --scope, "{{ item.item.scope }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  changed_when: true
+  loop: "{{ olympos_az_server_roles.results }}"
+  loop_control:
+    label: "{{ item.item.role }} on {{ item.item.scope }}"
+  register: olympos_az_server_role_create
+  retries: "{{ olympos_azure_retries }}"
+  delay: "{{ olympos_azure_retry_delay }}"
+  until: >-
+    olympos_az_server_role_create.rc | default(0) == 0
+    or olympos_az_server_role_create.stderr | default('') is not search('PrincipalNotFound|does not exist in the directory')
+  when: >-
+    item is skipped
+    or item.stdout | from_json | selectattr('principalId', 'equalto', olympos_server_principal_id) | list | length == 0
+
+# A new managed identity can take a moment to appear in Microsoft Graph.
+- name: List the server identity's app roles
+  ansible.builtin.command:
+    argv: [az, rest, --method, get, --url, "{{ olympos_graph_url }}/servicePrincipals/{{ olympos_server_principal_id }}/appRoleAssignments",
+           --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_server_app_roles
+  changed_when: false
+  check_mode: false
+  retries: "{{ olympos_azure_retries }}"
+  delay: "{{ olympos_azure_retry_delay }}"
+  until: olympos_az_server_app_roles.rc == 0 or 'Request_ResourceNotFound' not in olympos_az_server_app_roles.stderr
+  when: olympos_server_principal_id | length > 0
+
+- name: Record the Graph app role assignment and its command
+  ansible.builtin.set_fact:
+    olympos_graph_role_present: >-
+      {{ (olympos_az_server_app_roles.stdout | default('{"value": []}', true) | from_json).value
+         | selectattr('resourceId', 'equalto', olympos_graph_sp.id)
+         | selectattr('appRoleId', 'equalto', olympos_graph_role_id) | list | length > 0 }}
+    olympos_graph_role_command: >-
+      az rest --method post
+      --url {{ olympos_graph_url }}/servicePrincipals/{{ olympos_server_principal_id }}/appRoleAssignments
+      --body '{{ {'principalId': olympos_server_principal_id, 'resourceId': olympos_graph_sp.id,
+                  'appRoleId': olympos_graph_role_id} | to_json }}'
+
+- name: Give the server identity the Graph app role User.ReadBasic.All
+  ansible.builtin.command:
+    argv: [az, rest, --method, post, --url, "{{ olympos_graph_url }}/servicePrincipals/{{ olympos_server_principal_id }}/appRoleAssignments",
+           --body, "{{ {'principalId': olympos_server_principal_id, 'resourceId': olympos_graph_sp.id, 'appRoleId': olympos_graph_role_id} | to_json }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  changed_when: olympos_az_graph_role.rc | default(0) == 0
+  register: olympos_az_graph_role
+  failed_when: false
+  retries: "{{ olympos_azure_retries }}"
+  delay: "{{ olympos_azure_retry_delay }}"
+  until: >-
+    olympos_az_graph_role.rc | default(0) == 0
+    or 'Request_ResourceNotFound' not in olympos_az_graph_role.stderr | default('')
+  when: olympos_server_principal_id | length > 0 and not olympos_graph_role_present
+
+- name: Print the Graph app role command for an admin
+  ansible.builtin.debug:
+    msg:
+      - >-
+        The signed-in account may not assign the Microsoft Graph app role {{ olympos_graph_app_role }} to the server
+        identity ({{ olympos_server_principal_id }}): that needs Privileged Role Administrator or Global
+        Administrator. The server cannot look up users until an admin runs:
+      - "{{ olympos_graph_role_command }}"
+  when:
+    - olympos_az_graph_role.rc | default(0) != 0
+    - olympos_az_graph_role.stderr is search(olympos_az_denied_pattern)
+
+- name: Stop when the Graph app role assignment failed
+  ansible.builtin.fail:
+    msg: >-
+      Assigning the Graph app role {{ olympos_graph_app_role }} to the server identity failed:
+      {{ olympos_az_graph_role.stderr | trim }}
+  when:
+    - olympos_az_graph_role.rc | default(0) != 0
+    - olympos_az_graph_role.stderr is not search(olympos_az_denied_pattern)
+    - "'already exists' not in olympos_az_graph_role.stderr"
+
+- name: List the permission grants of the sign-in app
+  ansible.builtin.command:
+    argv: [az, ad, app, permission, list-grants, --id, "{{ olympos_app_client_id }}", --output, json]
+  register: olympos_az_app_grants
+  changed_when: false
+  check_mode: false
+  when: olympos_app_sp.id is defined
+
+- name: Record whether admin consent was granted
+  ansible.builtin.set_fact:
+    olympos_admin_consent_present: >-
+      {{ olympos_az_app_grants.stdout | default('[]', true) | from_json
+         | selectattr('consentType', 'equalto', 'AllPrincipals')
+         | selectattr('resourceId', 'equalto', olympos_graph_sp.id)
+         | map(attribute='scope') | map('split') | flatten | intersect(olympos_signin_scopes) | length
+         == olympos_signin_scopes | length }}
+
+- name: Grant tenant-wide admin consent for the sign-in scopes
+  ansible.builtin.command:
+    argv: [az, ad, app, permission, admin-consent, --id, "{{ olympos_app_client_id }}"]
+  changed_when: olympos_az_admin_consent.rc | default(0) == 0
+  register: olympos_az_admin_consent
+  failed_when: false
+  when: olympos_app_sp.id is defined and not olympos_admin_consent_present
+
+- name: Print the admin consent command for an admin
+  ansible.builtin.debug:
+    msg:
+      - >-
+        The signed-in account may not grant tenant-wide admin consent for {{ olympos_signin_scopes | join(', ') }}
+        to the sign-in app {{ olympos_app_client_id }}. Until an admin runs the command below (or grants consent
+        in the Entra admin center), each user is asked to consent at the first sign-in:
+      - az ad app permission admin-consent --id {{ olympos_app_client_id }}
+  when:
+    - olympos_az_admin_consent.rc | default(0) != 0
+    - olympos_az_admin_consent.stderr is search(olympos_az_denied_pattern)
+
+- name: Stop when admin consent failed
+  ansible.builtin.fail:
+    msg: "Granting admin consent to the sign-in app {{ olympos_app_client_id }} failed: {{ olympos_az_admin_consent.stderr | trim }}"
+  when:
+    - olympos_az_admin_consent.rc | default(0) != 0
+    - olympos_az_admin_consent.stderr is not search(olympos_az_denied_pattern)
