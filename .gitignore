@@ -1,0 +1,4 @@
+.superpowers/
+.cache/
+inventory/*.yml
+!inventory/example.yml
