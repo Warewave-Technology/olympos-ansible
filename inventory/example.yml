@@ -41,7 +41,7 @@ all:
           # azure_app_client_id: 00000000-0000-0000-0000-000000000000  # pin the Entra app instead of finding it by name
 
           # --- Optional config ---
-          # olympos_slack_bot_token_ref: kv://olympos-slack-bot-token  # slack.botTokenRef
+          # olympos_slack_bot_token_ref: kv://kv-olympos/olympos-slack-bot-token  # slack.botTokenRef (kv://<vault>/<secret>)
           # olympos_dead_mans_switch_url: https://hc-ping.example.com/uuid  # deadMansSwitch.url
           # olympos_target_ca_path: ~/secrets/target-ca.pem  # CA bundle on the control node -> targetTLS.caBundleFile
           # olympos_kv_references: []       # extra Key Vault references passed through to the config

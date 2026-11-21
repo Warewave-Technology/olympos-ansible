@@ -97,6 +97,9 @@
         identity ({{ olympos_server_principal_id }}): that needs Privileged Role Administrator or Global
         Administrator. The server cannot look up users until an admin runs:
       - "{{ olympos_graph_role_command }}"
+      - >-
+        After it is granted, restart olympos-server (sudo systemctl restart olympos-server). The managed identity's
+        token is cached and may take up to a day to pick up the new role.
   when:
     - olympos_az_graph_role.rc | default(0) != 0
     - olympos_az_graph_role.stderr is search(olympos_az_denied_pattern)

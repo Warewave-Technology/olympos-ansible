@@ -3,6 +3,9 @@
 # the play and the running service keeps its old configuration (the handlers have not run yet).
 # The service principal variables normally come from /etc/olympos/environment through the unit; a
 # sudo shell does not read that file, so they are passed here.
+# On the first Azure run the role assignments of the server identity (made at the end of play 2) may not have
+# propagated yet, so a Key Vault authorization failure is retried (about five minutes). Any other failure stops
+# at once, including the fake vault of tests/ ("no such host").
 - name: Check the configuration
   when: not olympos_skip_check_config | bool
   vars:
@@ -21,6 +24,12 @@
       register: olympos_check_config
       changed_when: false
       check_mode: false
+      retries: "{{ olympos_check_config_retries }}"
+      delay: "{{ olympos_check_config_delay }}"
+      until: >-
+        olympos_check_config.rc | default(0) == 0
+        or ((olympos_check_config.stderr | default('')) ~ (olympos_check_config.stdout | default('')))
+        is not search(olympos_check_config_auth_pattern)
   rescue:
     - name: Stop on a failed check-config
       ansible.builtin.fail:
@@ -28,6 +37,9 @@
           olympos-server check-config -db failed (run it by hand: sudo -u olympos olympos-server check-config -db):
           {{ (olympos_check_config.stderr | default('') | trim) or (olympos_check_config.stdout | default('') | trim)
           or (ansible_failed_result.msg | default('no output')) }}
+          {{ 'A new identity can take a few minutes to get Key Vault access; wait and re-run.'
+             if ((olympos_check_config.stderr | default('')) ~ (olympos_check_config.stdout | default('')))
+             is search(olympos_check_config_auth_pattern) else '' }}
 
 # Restarts and reloads queued by the file tasks happen here, after check-config and before the readiness wait.
 - name: Apply queued restarts and reloads

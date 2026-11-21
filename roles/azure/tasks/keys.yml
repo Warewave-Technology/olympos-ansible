@@ -99,14 +99,21 @@
     msg: >-
       {{ olympos_missing | join(', ') }} {{ 'is' if olympos_missing | length == 1 else 'are' }} missing from
       {{ azure_key_vault_name }}, but the VM already has Olympos data (table goose_db_version in the database
-      olympos). New keys would make that data unreadable, so the playbook does not create them. Restore the
-      original {{ olympos_missing | join(', ') }} into {{ azure_key_vault_name }} (or point azure_key_vault_name at
-      the vault that holds them), then run the playbook again.
+      olympos). {{ olympos_missing_keys_text }} {{ olympos_missing_client_secret_text }} Then run the playbook again.
   vars:
-    olympos_missing: >-
+    olympos_missing_data_keys: >-
       {{ ([olympos_kek_name] if not olympos_kek_exists else [])
-         + ([olympos_hmac_secret_name] if not olympos_hmac_exists else [])
-         + ([olympos_client_secret_name] if not olympos_client_secret_exists else []) }}
+         + ([olympos_hmac_secret_name] if not olympos_hmac_exists else []) }}
+    olympos_missing: >-
+      {{ olympos_missing_data_keys + ([olympos_client_secret_name] if not olympos_client_secret_exists else []) }}
+    olympos_missing_keys_text: >-
+      {{ ('New keys would make that data unreadable, so the playbook does not create them. Restore the original '
+          ~ (olympos_missing_data_keys | join(', ')) ~ ' into ' ~ azure_key_vault_name
+          ~ ' (or point azure_key_vault_name at the vault that holds them).') if olympos_missing_data_keys | length > 0 else '' }}
+    olympos_missing_client_secret_text: >-
+      {{ (olympos_client_secret_name ~ ' protects no stored data, so it can be recreated by hand: see "Rotating the'
+          ~ ' client secret by hand" in the README (a new secret for the Entra app, stored in ' ~ azure_key_vault_name
+          ~ ' under that name).') if not olympos_client_secret_exists else '' }}
   when: olympos_db_has_data | bool and olympos_missing | length > 0
 
 # The stored client secret is reused, never replaced. With no sign-in app yet it can only belong to another

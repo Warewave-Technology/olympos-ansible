@@ -21,3 +21,9 @@ olympos_package_dir: /var/tmp
 # readyz wait after the service started: 30 x 5 s.
 olympos_readyz_retries: 30
 olympos_readyz_delay: 5
+
+# check-config retries while the Key Vault role assignments of a new server identity propagate (only on an
+# authorization failure): 20 x 15 s is about five minutes.
+olympos_check_config_retries: 20
+olympos_check_config_delay: 15
+olympos_check_config_auth_pattern: 'Forbidden|403|AuthorizationFailed|ManagedIdentityCredential'

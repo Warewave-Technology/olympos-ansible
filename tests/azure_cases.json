@@ -324,6 +324,73 @@
       }
     },
     {
+      "name": "client-secret-missing-with-data",
+      "vars": {
+        "olympos_db_has_data": true
+      },
+      "state": {
+        "resource_groups": {
+          "rg-vms": {
+            "location": "westeurope"
+          },
+          "rg-olympos": {
+            "location": "westeurope"
+          }
+        },
+        "vaults": {
+          "kv-olympos-test": {
+            "name": "kv-olympos-test",
+            "resourceGroup": "rg-olympos",
+            "location": "westeurope",
+            "enableRbacAuthorization": true,
+            "enableSoftDelete": true,
+            "enablePurgeProtection": true,
+            "keys": {
+              "olympos-kek": {
+                "kty": "RSA",
+                "size": 3072,
+                "ops": [
+                  "wrapKey",
+                  "unwrapKey"
+                ],
+                "versions": [
+                  "v1"
+                ]
+              }
+            },
+            "secrets": {
+              "olympos-hmac": {
+                "value": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "versions": [
+                  "v1"
+                ]
+              }
+            },
+            "deleted_keys": {},
+            "deleted_secrets": {}
+          }
+        }
+      },
+      "expect": {
+        "ok": false,
+        "output": [
+          "olympos-oidc-client-secret is missing from kv-olympos-test",
+          "can be recreated by hand",
+          "Rotating the client secret by hand"
+        ],
+        "output_not": [
+          "would make that data unreadable"
+        ],
+        "log_not": [
+          "keyvault key create",
+          "keyvault secret set"
+        ],
+        "checks": [
+          "secrets_untouched"
+        ]
+      }
+    },
+    {
       "name": "hmac-soft-deleted",
       "state": {
         "resource_groups": {
