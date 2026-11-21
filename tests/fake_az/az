@@ -13,7 +13,8 @@ FAKE_AZ_FAIL='<substring>:<n>' makes the first n calls whose joined argv contain
 way Key Vault answers while a new role assignment propagates: (Forbidden), exit 1. With a third field,
 '<substring>:<n>:graph-lag', they fail like a Graph call about an object created moments ago.
 The state key "deny" (a list of substrings) makes matching Graph calls fail with
-Authorization_RequestDenied, as for an account without the needed Entra role.
+Authorization_RequestDenied, as for an account without the needed Entra role; "unauthorized" makes them
+fail with 401 Unauthorized instead.
 
 Errors and exit codes follow the real CLI (azure-cli 2.71, read from its source): az prints
 "ERROR: <message>" on stderr; a 404 from ARM or Key Vault exits 3 with "(<Code>) <message>";
@@ -245,6 +246,11 @@ def find_sp_by_id(state, ident):
 
 def check_deny(state, argv, graph_rest=False):
     joined = " ".join(argv)
+    for d in state.get("unauthorized", []):
+        if d in joined:
+            # e.g. the legacy admin-consent endpoint refusing the token of a non-admin
+            raise graph_rest_error(401, "Unauthorized", "InvalidAuthenticationToken",
+                                   "Access token validation failure.")[0]
     for d in state.get("deny", []):
         if d in joined:
             if graph_rest:

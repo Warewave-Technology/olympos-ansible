@@ -142,21 +142,16 @@
   failed_when: false
   when: olympos_app_sp.id is defined and not olympos_admin_consent_present
 
+# The legacy endpoint behind admin-consent (main.iam.ad.ext.azure.com) answers non-admins with 403, 400 or 401;
+# consent can be granted later by an admin, so no failure here stops the run.
 - name: Print the admin consent command for an admin
   ansible.builtin.debug:
     msg:
       - >-
-        The signed-in account is not allowed to grant tenant-wide admin consent for {{ olympos_signin_scopes | join(', ') }}
-        to the sign-in app {{ olympos_app_client_id }}. Until an admin runs the command below (or grants consent
-        in the Entra admin center), each user is asked to consent at the first sign-in:
+        Could not grant tenant-wide admin consent for {{ olympos_signin_scopes | join(', ') }} to the sign-in app
+        {{ olympos_app_client_id }} ({{ (olympos_az_admin_consent.stderr | trim).splitlines() | first | default('no error text') }}).
+        Granting it needs an Entra admin (Cloud Application Administrator, Application Administrator or Global
+        Administrator). Until an admin runs the command below (or grants consent in the Entra admin center), each
+        user is asked to consent at the first sign-in:
       - az ad app permission admin-consent --id {{ olympos_app_client_id }}
-  when:
-    - olympos_az_admin_consent.rc | default(0) != 0
-    - olympos_az_admin_consent.stderr is search(olympos_az_denied_pattern)
-
-- name: Stop when admin consent failed
-  ansible.builtin.fail:
-    msg: "Granting admin consent to the sign-in app {{ olympos_app_client_id }} failed: {{ olympos_az_admin_consent.stderr | trim }}"
-  when:
-    - olympos_az_admin_consent.rc | default(0) != 0
-    - olympos_az_admin_consent.stderr is not search(olympos_az_denied_pattern)
+  when: olympos_az_admin_consent.rc | default(0) != 0

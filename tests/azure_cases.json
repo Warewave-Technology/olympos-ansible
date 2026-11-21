@@ -4,6 +4,7 @@
     "keys replaced), the extra vars (base_vars updated with the case's vars), and what must come out.",
     "expect: ok (playbook rc 0 or not), output / output_not (substrings of the ansible output),",
     "log / log_not (substrings of any logged az argv, joined with spaces), log_count (exact counts),",
+    "no_writes_except: like no_writes, but these az commands (words only) may run.",
     "no_writes (no create/set/assign/update/POST call at all), checks (named state checks in azure_cases.py).",
     "then: further runs on the resulting state, each with its own expect (and check_mode / vars).",
     "Placeholders: @CERT_PEM@ is a fresh cert + key PEM made per run."
@@ -249,6 +250,20 @@
         "no_writes": true,
         "output": [
           "az keyvault recover --name kv-olympos-test --subscription 11111111-1111-4111-8111-111111111111"
+        ]
+      }
+    },
+    {
+      "name": "vault-missing-with-data",
+      "vars": {
+        "olympos_db_has_data": true
+      },
+      "expect": {
+        "ok": false,
+        "no_writes": true,
+        "output": [
+          "There is no Key Vault named kv-olympos-test (azure_key_vault_name)",
+          "already has Olympos data"
         ]
       }
     },
@@ -693,6 +708,41 @@
           "no_graph_role"
         ]
       }
+    },
+    {
+      "name": "admin-consent-unauthorized",
+      "state": {
+        "unauthorized": [
+          "admin-consent"
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "output": [
+          "Unauthorized(",
+          "az ad app permission admin-consent --id "
+        ],
+        "output_not": [
+          "is not allowed to assign"
+        ],
+        "checks": [
+          "no_admin_consent"
+        ]
+      },
+      "then": [
+        {
+          "expect": {
+            "ok": true,
+            "no_writes_except": [
+              "ad app permission admin-consent"
+            ],
+            "output": [
+              "changed=0",
+              "az ad app permission admin-consent --id "
+            ]
+          }
+        }
+      ]
     },
     {
       "name": "tenant-mismatch",

@@ -144,7 +144,8 @@ def server_principal(state, v):
     return sp_for(state, app["appId"])["id"]
 
 
-def check_fresh_world(state, v, facts, ctx, graph_rights=True):
+def check_fresh_world(state, v, facts, ctx, graph_rights=True, consent=None):
+    consent = graph_rights if consent is None else consent
     sub = v["azure_subscription_id"]
     kv = state["vaults"].get(v["azure_key_vault_name"])
     assert_(kv is not None, "vault missing")
@@ -201,11 +202,13 @@ def check_fresh_world(state, v, facts, ctx, graph_rights=True):
     if graph_rights:
         assert_(len(graph_role) == 1 and graph_role[0]["appRoleId"] == roles["User.ReadBasic.All"],
                 "server Graph app role wrong: {}".format(graph_role))
+    else:
+        assert_(not graph_role, "Graph app role assigned although denied")
+    if consent:
         assert_(len(grants) == 1 and set(grants[0]["scope"].split()) >= {"openid", "profile", "email"},
                 "admin consent missing: {}".format(grants))
     else:
-        assert_(not graph_role, "Graph app role assigned although denied")
-        assert_(not grants, "admin consent granted although denied")
+        assert_(not grants, "admin consent granted although refused")
     expect_facts = {"olympos_tenant_id": v["azure_tenant_id"], "olympos_app_client_id": app["appId"],
                     "olympos_kv_name": v["azure_key_vault_name"]}
     for k, val in expect_facts.items():
@@ -217,6 +220,10 @@ def check_fresh_world(state, v, facts, ctx, graph_rights=True):
 
 def check_no_graph_role(state, v, facts, ctx):
     check_fresh_world(state, v, facts, ctx, graph_rights=False)
+
+
+def check_no_admin_consent(state, v, facts, ctx):
+    check_fresh_world(state, v, facts, ctx, graph_rights=True, consent=False)
 
 
 def check_azure_vm_identity(state, v, facts, ctx):
@@ -297,6 +304,7 @@ CHECKS = {
     "client_secret_reused": check_client_secret_reused,
     "fresh_world": check_fresh_world,
     "no_graph_role": check_no_graph_role,
+    "no_admin_consent": check_no_admin_consent,
     "azure_vm_identity": check_azure_vm_identity,
     "non_azure_sp": check_non_azure_sp,
     "nothing_created": check_nothing_created,
@@ -421,9 +429,10 @@ def evaluate(expect, rc, output, log, facts, state, v, ctx):
     for s, n in expect.get("log_count", {}).items():
         c = sum(1 for j in joined if s in j)
         check(c == n, "{!r} called {} times, expected {}".format(s, c, n))
-    if expect.get("no_writes"):
+    if expect.get("no_writes") or "no_writes_except" in expect:
+        allowed = set(expect.get("no_writes_except", []))
         writes = [" ".join(words(a)) + (" (" + a[a.index("--method") + 1] + ")" if "--method" in a else "")
-                  for a in log if is_write(a)]
+                  for a in log if is_write(a) and " ".join(words(a)) not in allowed]
         check(not writes, "write calls: {}".format(writes))
     try:
         check_invariants(state, log, output, ctx)

@@ -20,6 +20,18 @@
     olympos_kv_new: "{{ olympos_az_kv_show.rc != 0 }}"
     olympos_kv: "{{ olympos_az_kv_show.stdout | from_json if olympos_az_kv_show.rc == 0 else {} }}"
 
+# Before any write: the VM's data is encrypted with keys in an existing vault, so a missing vault means a wrong
+# name (or a deleted vault). A new vault would be premium and purge-protected, and its name reserved for 90 days.
+- name: Stop when the vault is missing but the VM already has Olympos data
+  ansible.builtin.fail:
+    msg: >-
+      There is no Key Vault named {{ azure_key_vault_name }} (azure_key_vault_name) in subscription
+      {{ azure_subscription_id }}, but the VM already has Olympos data (table goose_db_version in the database
+      olympos). Its keys must be in an existing vault: set azure_key_vault_name to that vault (if it was deleted,
+      recover it: az keyvault recover --name {{ azure_key_vault_name }} --subscription {{ azure_subscription_id }}),
+      then run the playbook again. The playbook does not create a new vault next to existing data.
+  when: olympos_kv_new and olympos_db_has_data | bool
+
 - name: Stop when the existing vault lacks RBAC, soft delete or purge protection
   ansible.builtin.fail:
     msg: >-
