@@ -4,7 +4,9 @@
 - name: Reload olympos-server
   # try-reload-or-restart does nothing while the service is stopped (first run), unlike
   # `systemctl reload`, which fails then; the systemd module has no equivalent.
-  ansible.builtin.command: systemctl try-reload-or-restart olympos-server  # noqa: command-instead-of-module
+  # The marker records the reload time: a reload does not change the service start time, and the
+  # staleness check in tasks/service.yml compares the TLS files with the later of the two.
+  ansible.builtin.shell: systemctl try-reload-or-restart olympos-server && touch /run/olympos-ansible-reloaded  # noqa: command-instead-of-module
   changed_when: true
 
 - name: Restart olympos-server
