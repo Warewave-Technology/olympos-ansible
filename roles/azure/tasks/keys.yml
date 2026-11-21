@@ -109,6 +109,18 @@
          + ([olympos_client_secret_name] if not olympos_client_secret_exists else []) }}
   when: olympos_db_has_data | bool and olympos_missing | length > 0
 
+# The stored client secret is reused, never replaced. With no sign-in app yet it can only belong to another
+# app registration, and reusing it next to a new app would leave a server nobody can sign in to.
+- name: Stop when olympos-oidc-client-secret exists but the sign-in app does not
+  ansible.builtin.fail:
+    msg: >-
+      {{ olympos_client_secret_name }} exists in {{ azure_key_vault_name }}, but there is no Entra app named
+      '{{ azure_app_name }}' (azure_app_name), so that client secret belongs to another app registration. Set
+      azure_app_client_id to the client ID of the app it belongs to; or, to use a new app, store a client secret
+      of that app as {{ olympos_client_secret_name }} yourself; then run the playbook again. The playbook never
+      replaces an existing {{ olympos_client_secret_name }}.
+  when: olympos_client_secret_exists and olympos_app_matches | length == 0
+
 - name: Create the key olympos-kek (RSA 3072, wrapKey/unwrapKey)
   ansible.builtin.command:
     argv: [az, keyvault, key, create, --vault-name, "{{ azure_key_vault_name }}", --name, "{{ olympos_kek_name }}",

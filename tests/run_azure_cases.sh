@@ -12,7 +12,7 @@ export PATH="$here/fake_az:$PATH"
 
 resolved="$(command -v az || true)"
 if [ "$resolved" != "$here/fake_az/az" ] || ! grep -q 'FAKE_AZ_MARKER' "$resolved"; then
-  echo "refusing to run: az resolves to '${resolved}', not the fake $here/fake_az/az" >&2
+  echo "refusing to run: az resolves to '${resolved}', which is not the fake az ($here/fake_az/az with FAKE_AZ_MARKER)" >&2
   exit 2
 fi
 

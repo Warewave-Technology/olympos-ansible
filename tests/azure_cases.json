@@ -561,18 +561,85 @@
             "deleted_keys": {},
             "deleted_secrets": {}
           }
-        }
+        },
+        "apps": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000003",
+            "appId": "c1000000-0000-4000-8000-000000000003",
+            "displayName": "olympos",
+            "web": {
+              "redirectUris": [],
+              "implicitGrantSettings": {
+                "enableIdTokenIssuance": false
+              }
+            },
+            "requiredResourceAccess": [],
+            "passwordCredentials": [],
+            "keyCredentials": []
+          }
+        ]
       },
       "expect": {
         "ok": true,
         "log_not": [
           "ad app credential reset",
+          "ad app create",
           "keyvault key create",
           "keyvault secret set"
         ],
         "checks": [
           "secrets_untouched",
           "client_secret_reused"
+        ]
+      }
+    },
+    {
+      "name": "client-secret-without-app",
+      "state": {
+        "resource_groups": {
+          "rg-vms": {
+            "location": "westeurope"
+          },
+          "rg-olympos": {
+            "location": "westeurope"
+          }
+        },
+        "vaults": {
+          "kv-olympos-test": {
+            "name": "kv-olympos-test",
+            "resourceGroup": "rg-olympos",
+            "location": "westeurope",
+            "enableRbacAuthorization": true,
+            "enableSoftDelete": true,
+            "enablePurgeProtection": true,
+            "keys": {},
+            "secrets": {
+              "olympos-oidc-client-secret": {
+                "value": "existing-client-secret-value",
+                "versions": [
+                  "v1"
+                ]
+              }
+            },
+            "deleted_keys": {},
+            "deleted_secrets": {}
+          }
+        }
+      },
+      "expect": {
+        "ok": false,
+        "output": [
+          "belongs to another app registration",
+          "azure_app_client_id"
+        ],
+        "log_not": [
+          "ad app create",
+          "keyvault key create",
+          "keyvault secret set",
+          "ad app credential reset"
+        ],
+        "checks": [
+          "secrets_untouched"
         ]
       }
     },
@@ -585,6 +652,21 @@
         "ok": true,
         "log_count": {
           "keyvault key create": 3
+        },
+        "checks": [
+          "fresh_world"
+        ]
+      }
+    },
+    {
+      "name": "graph-lag",
+      "env": {
+        "FAKE_AZ_FAIL": "ad sp create:2:graph-lag"
+      },
+      "expect": {
+        "ok": true,
+        "log_count": {
+          "ad sp create": 3
         },
         "checks": [
           "fresh_world"

@@ -10,7 +10,8 @@ $FAKE_AZ_LOG. Secret values only ever reach the fake through a file named by --f
 /dev/stdin), exactly as the real `az keyvault secret set --file` reads them.
 
 FAKE_AZ_FAIL='<substring>:<n>' makes the first n calls whose joined argv contains <substring> fail the
-way Key Vault answers while a new role assignment propagates: (Forbidden), exit 1.
+way Key Vault answers while a new role assignment propagates: (Forbidden), exit 1. With a third field,
+'<substring>:<n>:graph-lag', they fail like a Graph call about an object created moments ago.
 The state key "deny" (a list of substrings) makes matching Graph calls fail with
 Authorization_RequestDenied, as for an account without the needed Entra role.
 
@@ -856,18 +857,25 @@ def render(obj, opts):
 
 
 def fail_injected(state, argv):
+    """FAKE_AZ_FAIL='<substring>:<n>[:forbidden|graph-lag]'; returns the error to raise, or None."""
     spec = os.environ.get("FAKE_AZ_FAIL")
     if not spec:
-        return False
-    substr, _, n = spec.rpartition(":")
-    joined = " ".join(argv)
-    if substr not in joined:
-        return False
+        return None
+    m = re.fullmatch(r"(.+):(\d+)(?::(forbidden|graph-lag))?", spec)
+    if not m:
+        raise AzError("fake az: bad FAKE_AZ_FAIL {!r}".format(spec), 2)
+    substr, n, kind = m.group(1), int(m.group(2)), m.group(3) or "forbidden"
+    if substr not in " ".join(argv):
+        return None
     counts = state.setdefault("_fail_counts", {})
-    if counts.get(substr, 0) >= int(n):
-        return False
+    if counts.get(substr, 0) >= n:
+        return None
     counts[substr] = counts.get(substr, 0) + 1
-    return True
+    if kind == "graph-lag":
+        # An object created moments ago that this Graph replica does not know yet (az ad: GraphError text).
+        return AzError("Resource 'x' does not exist or one of its queried reference-property objects are not "
+                       "present.", 1)
+    return forbidden_kv(argv)
 
 
 def main(argv):
@@ -887,9 +895,10 @@ def main(argv):
         if cmd[0] in NO_SUBSCRIPTION and "--subscription" in opts:
             raise AzError("unrecognized arguments: --subscription", 2)
         sub = sub_of(state, opts, cmd)
-        if fail_injected(state, argv):
+        injected = fail_injected(state, argv)
+        if injected:
             save_state(state)
-            raise forbidden_kv(argv)
+            raise injected
         if cmd[0] == "ad" and cmd[-1] != "admin-consent":
             check_deny(state, argv)
         result = func(state, opts, argv, sub)

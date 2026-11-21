@@ -21,3 +21,7 @@ olympos_default_app_role_id: 00000000-0000-0000-0000-000000000000
 
 # stderr of a call refused for lack of rights (Graph: Authorization_RequestDenied; az ad: Insufficient privileges).
 olympos_az_denied_pattern: "Authorization_RequestDenied|Forbidden|Insufficient privileges"
+
+# stderr of a Graph call about an object created moments ago that Graph does not show everywhere yet;
+# such calls are retried (olympos_azure_retries x olympos_azure_retry_delay).
+olympos_az_lag_pattern: "does not exist|doesn't exist|does not reference a valid application|Request_ResourceNotFound"

@@ -93,7 +93,7 @@
   ansible.builtin.debug:
     msg:
       - >-
-        The signed-in account may not assign the Microsoft Graph app role {{ olympos_graph_app_role }} to the server
+        The signed-in account is not allowed to assign the Microsoft Graph app role {{ olympos_graph_app_role }} to the server
         identity ({{ olympos_server_principal_id }}): that needs Privileged Role Administrator or Global
         Administrator. The server cannot look up users until an admin runs:
       - "{{ olympos_graph_role_command }}"
@@ -116,6 +116,9 @@
     argv: [az, ad, app, permission, list-grants, --id, "{{ olympos_app_client_id }}", --output, json]
   register: olympos_az_app_grants
   changed_when: false
+  retries: "{{ olympos_azure_retries }}"
+  delay: "{{ olympos_azure_retry_delay }}"
+  until: olympos_az_app_grants.rc | default(0) == 0 or olympos_az_app_grants.stderr | default('') is not search(olympos_az_lag_pattern)
   check_mode: false
   when: olympos_app_sp.id is defined
 
@@ -132,6 +135,9 @@
   ansible.builtin.command:
     argv: [az, ad, app, permission, admin-consent, --id, "{{ olympos_app_client_id }}"]
   changed_when: olympos_az_admin_consent.rc | default(0) == 0
+  retries: "{{ olympos_azure_retries }}"
+  delay: "{{ olympos_azure_retry_delay }}"
+  until: olympos_az_admin_consent.rc | default(0) == 0 or olympos_az_admin_consent.stderr | default('') is not search(olympos_az_lag_pattern)
   register: olympos_az_admin_consent
   failed_when: false
   when: olympos_app_sp.id is defined and not olympos_admin_consent_present
@@ -140,7 +146,7 @@
   ansible.builtin.debug:
     msg:
       - >-
-        The signed-in account may not grant tenant-wide admin consent for {{ olympos_signin_scopes | join(', ') }}
+        The signed-in account is not allowed to grant tenant-wide admin consent for {{ olympos_signin_scopes | join(', ') }}
         to the sign-in app {{ olympos_app_client_id }}. Until an admin runs the command below (or grants consent
         in the Entra admin center), each user is asked to consent at the first sign-in:
       - az ad app permission admin-consent --id {{ olympos_app_client_id }}
