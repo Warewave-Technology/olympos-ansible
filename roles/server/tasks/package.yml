@@ -1,0 +1,107 @@
+---
+# The package was verified on the control node (release role). It is copied to the VM and installed from
+# the file. An older installed version is dumped first: the database is migrated at the next start and an
+# older binary does not run on a migrated schema (docs/install-systemd.md section 6).
+- name: Back up the database before an upgrade
+  when: olympos_installed_older | bool
+  block:
+    - name: Create the pre-upgrade dump directory
+      ansible.builtin.file:
+        path: "{{ olympos_state_dir }}/pre-upgrade"
+        state: directory
+        owner: olympos
+        group: olympos
+        mode: "0700"
+
+    - name: Read the size of the database olympos
+      ansible.builtin.command:
+        argv: [psql, -d, postgres, -Atc, "select pg_database_size('olympos')"]
+        chdir: /
+      become: true
+      become_user: postgres
+      register: olympos_db_size
+      changed_when: false
+      check_mode: false
+
+    - name: Read the free space on the state directory
+      ansible.builtin.command:
+        argv: [df, --block-size=1, --output=avail, "{{ olympos_state_dir }}"]
+      register: olympos_free_space
+      changed_when: false
+      check_mode: false
+
+    - name: Stop when there is not enough room for the dump
+      ansible.builtin.assert:
+        that: olympos_free_space.stdout_lines | last | trim | int >= 2 * (olympos_db_size.stdout | trim | int)
+        fail_msg: >-
+          Not enough free space on {{ olympos_state_dir }} for the pre-upgrade dump: the database olympos is
+          {{ olympos_db_size.stdout | trim }} bytes, at least twice that is needed, and
+          {{ olympos_free_space.stdout_lines | last | trim }} bytes are free. Free up space, then run the
+          playbook again.
+        quiet: true
+
+    - name: Read the UTC time for the dump name
+      ansible.builtin.command: date -u +%Y%m%dT%H%M%SZ
+      register: olympos_dump_time
+      changed_when: false
+      check_mode: false
+
+    - name: Dump the database olympos
+      ansible.builtin.command:
+        argv: [pg_dump, -Fc, -f, "{{ olympos_dump_path }}", olympos]
+        chdir: "{{ olympos_state_dir }}"
+      become: true
+      become_user: olympos
+      register: olympos_dump
+      changed_when: true
+      vars:
+        olympos_dump_path: "{{ olympos_state_dir }}/pre-upgrade/{{ olympos_installed_version }}-{{ olympos_dump_time.stdout | trim }}.dump"
+
+    - name: Restrict the dump to the olympos user
+      ansible.builtin.file:
+        path: "{{ olympos_state_dir }}/pre-upgrade/{{ olympos_installed_version }}-{{ olympos_dump_time.stdout | trim }}.dump"
+        owner: olympos
+        group: olympos
+        mode: "0600"
+  rescue:
+    - name: Remove the incomplete dump
+      ansible.builtin.file:
+        path: "{{ olympos_state_dir }}/pre-upgrade/{{ olympos_installed_version }}-{{ olympos_dump_time.stdout | default('') | trim }}.dump"
+        state: absent
+      when: olympos_dump_time is defined and olympos_dump_time.stdout is defined
+
+    - name: Stop before the package is installed
+      ansible.builtin.fail:
+        msg: >-
+          The pre-upgrade dump failed, so olympos-server {{ olympos_installed_version }} was not upgraded
+          ({{ (olympos_dump.stderr | default('') | trim) or (ansible_failed_result.msg | default('see the task above')) }}).
+          Fix the cause, then run the playbook again.
+
+- name: Install the package
+  when: olympos_install_package | bool
+  block:
+    - name: Copy the verified package to the VM
+      ansible.builtin.copy:
+        src: "{{ olympos_package_path }}"
+        dest: "{{ olympos_package_dir }}/{{ olympos_package_name }}"
+        mode: "0644"
+
+    - name: Install the package (Debian family)
+      ansible.builtin.apt:
+        deb: "{{ olympos_package_dir }}/{{ olympos_package_name }}"
+        state: present
+      when: olympos_vm_family == 'debian'
+
+    # The RPM carries no signature of its own: authenticity was proven on the control node (SHA-256 and
+    # cosign, release role), so dnf is told not to look for a GPG signature on this local file.
+    - name: Install the package (RedHat family)
+      ansible.builtin.dnf:
+        name: "{{ olympos_package_dir }}/{{ olympos_package_name }}"
+        state: present
+        disable_gpg_check: true
+      when: olympos_vm_family == 'redhat'
+
+    - name: Remove the copied package
+      ansible.builtin.file:
+        path: "{{ olympos_package_dir }}/{{ olympos_package_name }}"
+        state: absent

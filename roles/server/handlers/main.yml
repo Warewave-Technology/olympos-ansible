@@ -1,0 +1,13 @@
+---
+# Order matters: the reload comes first, so a run that needs both reloads the old process and then
+# restarts it. A SIGHUP right after a start could reach a process that has no handler for it yet.
+- name: Reload olympos-server
+  # try-reload-or-restart does nothing while the service is stopped (first run), unlike
+  # `systemctl reload`, which fails then; the systemd module has no equivalent.
+  ansible.builtin.command: systemctl try-reload-or-restart olympos-server  # noqa: command-instead-of-module
+  changed_when: true
+
+- name: Restart olympos-server
+  ansible.builtin.systemd_service:
+    name: olympos-server
+    state: restarted

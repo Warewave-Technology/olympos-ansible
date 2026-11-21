@@ -1,0 +1,18 @@
+---
+# Fixed names and paths (DESIGN.md). Not inventory variables.
+# The three secret names are the same as in the azure role, which creates them.
+olympos_kek_name: olympos-kek
+olympos_hmac_secret_name: olympos-hmac
+olympos_client_secret_name: olympos-oidc-client-secret
+
+olympos_service: olympos-server
+olympos_config_dir: /etc/olympos
+olympos_state_dir: /var/lib/olympos
+# The metrics listener doubles as the health endpoint (listen.metrics in config.yaml).
+olympos_metrics_listen: 127.0.0.1:9090
+
+# PostgreSQL 16 server (+ client 17) from PGDG, docs/install-systemd.md section 2.
+olympos_pg_server_major: 16
+olympos_pg_client_major: 17
+# systemd unit of the PostgreSQL server per OS family.
+olympos_pg_service: "{{ 'postgresql' if olympos_vm_family == 'debian' else 'postgresql-' ~ olympos_pg_server_major }}"

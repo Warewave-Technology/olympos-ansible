@@ -1,0 +1,115 @@
+---
+# Olympos' own database: PostgreSQL 16 on this VM, as in docs/install-systemd.md section 2. The server
+# package comes from PGDG, which also provides the pg_dump 13-17 that backups of the targets need.
+- name: Install PostgreSQL from PGDG (Debian family)
+  when: olympos_vm_family == 'debian'
+  block:
+    - name: Install the PGDG repository helper
+      ansible.builtin.apt:
+        name: postgresql-common
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Look for the PGDG repository
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/apt/sources.list.d/pgdg.list
+        - /etc/apt/sources.list.d/pgdg.sources
+      register: olympos_pgdg_repo
+
+    - name: Add the PGDG repository
+      ansible.builtin.command: /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+      changed_when: true
+      when: olympos_pgdg_repo.results | selectattr('stat.exists') | list | length == 0
+
+    - name: Install the PostgreSQL server and client
+      ansible.builtin.apt:
+        name:
+          - "postgresql-{{ olympos_pg_server_major }}"
+          - "postgresql-client-{{ olympos_pg_client_major }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+- name: Install PostgreSQL from PGDG (RedHat family)
+  when: olympos_vm_family == 'redhat'
+  block:
+    # The repository package cannot be verified before its own key is installed; the docs install it the
+    # same way. Every package from the repository afterwards is checked against that key.
+    - name: Install the PGDG repository package
+      ansible.builtin.dnf:
+        name: "https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-{{ ansible_architecture }}/pgdg-redhat-repo-latest.noarch.rpm"
+        state: present
+        disable_gpg_check: true
+
+    # The distribution's own postgresql module would shadow the PGDG packages.
+    - name: Disable the distribution's postgresql module
+      ansible.builtin.command: dnf -y module disable postgresql
+      register: olympos_dnf_module_disable
+      changed_when: "'Nothing to do' not in olympos_dnf_module_disable.stdout"
+
+    - name: Install the PostgreSQL server, contrib and client
+      ansible.builtin.dnf:
+        name:
+          - "postgresql{{ olympos_pg_server_major }}-server"
+          - "postgresql{{ olympos_pg_server_major }}-contrib"
+          - "postgresql{{ olympos_pg_client_major }}"
+        state: present
+
+    - name: Look for the initialised PostgreSQL data directory
+      ansible.builtin.stat:
+        path: "/var/lib/pgsql/{{ olympos_pg_server_major }}/data/PG_VERSION"
+      register: olympos_pg_version_file
+
+    - name: Initialise the PostgreSQL data directory
+      ansible.builtin.command: "/usr/pgsql-{{ olympos_pg_server_major }}/bin/postgresql-{{ olympos_pg_server_major }}-setup initdb"
+      changed_when: true
+      when: not olympos_pg_version_file.stat.exists
+
+- name: Enable and start PostgreSQL
+  ansible.builtin.systemd_service:
+    name: "{{ olympos_pg_service }}"
+    enabled: true
+    state: started
+
+# community.general.postgresql_* would need psycopg2 on the VM; psql and createuser/createdb do not.
+# Peer authentication over the Unix socket: the postgres OS user is the superuser.
+- name: Ask PostgreSQL whether the role olympos exists
+  ansible.builtin.command:
+    argv: [psql, -d, postgres, -Atc, "select 1 from pg_roles where rolname = 'olympos'"]
+    chdir: /
+  become: true
+  become_user: postgres
+  register: olympos_pg_role
+  changed_when: false
+  check_mode: false
+
+- name: Create the PostgreSQL role olympos
+  ansible.builtin.command:
+    argv: [createuser, olympos]
+    chdir: /
+  become: true
+  become_user: postgres
+  changed_when: true
+  when: olympos_pg_role.stdout | trim != '1'
+
+- name: Ask PostgreSQL whether the database olympos exists
+  ansible.builtin.command:
+    argv: [psql, -d, postgres, -Atc, "select 1 from pg_database where datname = 'olympos'"]
+    chdir: /
+  become: true
+  become_user: postgres
+  register: olympos_pg_database
+  changed_when: false
+  check_mode: false
+
+- name: Create the database olympos
+  ansible.builtin.command:
+    argv: [createdb, -O, olympos, olympos]
+    chdir: /
+  become: true
+  become_user: postgres
+  changed_when: true
+  when: olympos_pg_database.stdout | trim != '1'

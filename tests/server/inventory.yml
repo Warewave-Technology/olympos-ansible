@@ -1,0 +1,26 @@
+---
+# Test inventory for the server role against a systemd container (tests/server/Dockerfile). Not a real
+# install: no Azure, a fake vault name, throw-away TLS and service principal files.
+#   OLYMPOS_TEST_DIR=<dir with ui.crt, ui.key, sp.pem> ansible-playbook -i tests/server/inventory.yml \
+#     site.yml --tags server -e olympos_package_path=<verified .deb> -e olympos_package_name=<its name> \
+#     -e olympos_tenant_id=<uuid> -e olympos_app_client_id=<uuid> -e olympos_sp_client_id=<uuid> \
+#     -e olympos_kv_name=kv-test-none
+# check-config stops at "key vault: read the HMAC secret"; add -e olympos_skip_check_config=true to start
+# the service anyway (it then fails at "load hmac key"; the readyz wait is skipped with it).
+all:
+  children:
+    olympos:
+      hosts:
+        olympos-ans-t4-ubuntu:
+          ansible_connection: community.docker.docker
+          ansible_user: root
+          olympos_version: v0.1.0
+          olympos_azure_vm: false
+          olympos_public_url: https://olympos.test.invalid
+          olympos_gateway_url: olympos.test.invalid:8443
+          olympos_ui_port: 443
+          olympos_tls_cert_path: "{{ lookup('env', 'OLYMPOS_TEST_DIR') }}/ui.crt"
+          olympos_tls_key_path: "{{ lookup('env', 'OLYMPOS_TEST_DIR') }}/ui.key"
+          olympos_sp_cert_path: "{{ lookup('env', 'OLYMPOS_TEST_DIR') }}/sp.pem"
+          olympos_admin_object_ids:
+            - 11111111-1111-1111-1111-111111111111

@@ -1,0 +1,123 @@
+---
+# Files under /etc/olympos and the systemd drop-in. The playbook owns config.yaml completely: it is
+# rendered on every run. The group olympos exists since the package is installed.
+- name: Create the TLS directory
+  ansible.builtin.file:
+    path: "{{ olympos_config_dir }}/tls"
+    state: directory
+    owner: root
+    group: olympos
+    mode: "0750"
+
+# A new certificate only needs a reload (SIGHUP); everything else below restarts the service.
+- name: Install the UI TLS certificate
+  ansible.builtin.copy:
+    src: "{{ olympos_tls_cert_path | expanduser }}"
+    dest: "{{ olympos_config_dir }}/tls/ui.crt"
+    owner: root
+    group: olympos
+    mode: "0640"
+  notify: Reload olympos-server
+
+- name: Install the UI TLS private key
+  ansible.builtin.copy:
+    src: "{{ olympos_tls_key_path | expanduser }}"
+    dest: "{{ olympos_config_dir }}/tls/ui.key"
+    owner: root
+    group: olympos
+    mode: "0640"
+  no_log: true
+  notify: Reload olympos-server
+
+- name: Install the CA bundle for the targets
+  ansible.builtin.copy:
+    src: "{{ olympos_target_ca_path | expanduser }}"
+    dest: "{{ olympos_config_dir }}/target-ca.crt"
+    owner: root
+    group: olympos
+    mode: "0640"
+  when: olympos_target_ca_path | length > 0
+  notify: Restart olympos-server
+
+- name: Remove the CA bundle when targetTLS is not configured
+  ansible.builtin.file:
+    path: "{{ olympos_config_dir }}/target-ca.crt"
+    state: absent
+  when: olympos_target_ca_path | length == 0
+  notify: Restart olympos-server
+
+# Key Vault access: a managed identity needs no file; a service principal needs its certificate and the
+# variables the Azure SDK reads. In managed identity mode neither file may remain.
+- name: Install the service principal certificate
+  ansible.builtin.copy:
+    src: "{{ olympos_sp_cert_path | expanduser }}"
+    dest: "{{ olympos_config_dir }}/sp.pem"
+    owner: root
+    group: olympos
+    mode: "0640"
+  no_log: true
+  when: not olympos_azure_vm | bool
+  notify: Restart olympos-server
+
+- name: Write the service environment
+  ansible.builtin.template:
+    src: environment.j2
+    dest: "{{ olympos_config_dir }}/environment"
+    owner: root
+    group: olympos
+    mode: "0640"
+  when: not olympos_azure_vm | bool
+  notify: Restart olympos-server
+
+- name: Remove service principal files in managed identity mode
+  ansible.builtin.file:
+    path: "{{ olympos_config_dir }}/{{ item }}"
+    state: absent
+  loop:
+    - sp.pem
+    - environment
+  when: olympos_azure_vm | bool
+  notify: Restart olympos-server
+
+- name: Render the configuration
+  ansible.builtin.template:
+    src: config.yaml.j2
+    dest: "{{ olympos_config_dir }}/config.yaml"
+    owner: root
+    group: olympos
+    mode: "0640"
+  notify: Restart olympos-server
+
+# Binding a port below 1024 needs a capability the unit drops by default.
+- name: Create the drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/olympos-server.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: olympos_ui_port | int < 1024
+
+- name: Allow binding the UI port
+  ansible.builtin.template:
+    src: bind.conf.j2
+    dest: /etc/systemd/system/olympos-server.service.d/bind.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: olympos_ui_port | int < 1024
+  register: olympos_dropin_present
+  notify: Restart olympos-server
+
+- name: Remove the port binding drop-in when the UI port is not below 1024
+  ansible.builtin.file:
+    path: /etc/systemd/system/olympos-server.service.d/bind.conf
+    state: absent
+  when: olympos_ui_port | int >= 1024
+  register: olympos_dropin_absent
+  notify: Restart olympos-server
+
+- name: Make systemd read the drop-in change
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: olympos_dropin_present is changed or olympos_dropin_absent is changed

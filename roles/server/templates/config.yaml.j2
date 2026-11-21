@@ -1,0 +1,54 @@
+{#
+  The whole /etc/olympos/config.yaml: the keys of deploy/systemd/config.yaml that apply to this install,
+  built as a dict, deep-merged with olympos_extra_config and written as YAML. Optional keys appear only
+  when their variable is set.
+#}
+{%- set key_vault = {
+      'provider': 'azure',
+      'name': olympos_kv_name,
+      'kekName': olympos_kek_name,
+      'hmacSecretName': olympos_hmac_secret_name,
+      'managedIdentityClientID': (olympos_identity_client_id if olympos_azure_vm | bool else ''),
+    }
+    | combine({'references': olympos_kv_references} if olympos_kv_references | length > 0 else {})
+-%}
+{%- set config = {
+      'publicURL': olympos_public_url,
+      'agentGatewayURL': olympos_gateway_url,
+      'listen': {
+        'http': ':' ~ olympos_ui_port,
+        'gateway': ':8443',
+        'metrics': olympos_metrics_listen,
+        'tlsCertFile': olympos_config_dir ~ '/tls/ui.crt',
+        'tlsKeyFile': olympos_config_dir ~ '/tls/ui.key',
+      },
+      'entra': {
+        'tenantID': olympos_tenant_id,
+        'clientID': olympos_app_client_id,
+        'clientSecretRef': 'kv://' ~ olympos_kv_name ~ '/' ~ olympos_client_secret_name,
+      },
+      'bootstrapAdmins': olympos_admin_object_ids,
+      'keyVault': key_vault,
+      'database': {
+        'dsn': 'postgres:///olympos?host=/var/run/postgresql',
+      },
+      'backup': {
+        'pgDumpDir': '/usr/lib/olympos/pg:/usr/lib/postgresql:/usr/pgsql-{major}/bin',
+        'nfsRoot': olympos_state_dir ~ '/nfs',
+      },
+      'audit': {
+        'kubescapeBin': '/usr/lib/olympos/bin/kubescape',
+        'polarisBin': '/usr/lib/olympos/bin/polaris',
+      },
+      'security': {
+        'trivyBin': '/usr/lib/olympos/bin/trivy',
+        'trivyCacheDir': olympos_state_dir ~ '/trivy-cache',
+      },
+    }
+    | combine({'slack': {'botTokenRef': olympos_slack_bot_token_ref}} if olympos_slack_bot_token_ref | length > 0 else {})
+    | combine({'deadMansSwitch': {'url': olympos_dead_mans_switch_url}} if olympos_dead_mans_switch_url | length > 0 else {})
+    | combine({'targetTLS': {'caBundleFile': olympos_config_dir ~ '/target-ca.crt'}} if olympos_target_ca_path | length > 0 else {})
+-%}
+# Managed by Ansible (olympos-ansible). Every run rewrites this file; change it through the inventory
+# (olympos_extra_config for anything the variables do not cover), not by hand.
+{{ {'olympos': config | combine(olympos_extra_config, recursive=True)} | to_nice_yaml(indent=2, sort_keys=False) }}

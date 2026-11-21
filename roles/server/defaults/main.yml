@@ -6,3 +6,18 @@ olympos_ui_port: 443
 olympos_extra_config: {}
 # Skip `olympos-server check-config -db` (only for a VM whose Key Vault is not reachable yet).
 olympos_skip_check_config: false
+
+# Optional config keys: a key is left out of config.yaml while its variable is empty.
+olympos_slack_bot_token_ref: ""       # slack.botTokenRef (kv://...)
+olympos_dead_mans_switch_url: ""      # deadMansSwitch.url
+olympos_target_ca_path: ""            # CA bundle on the control node, copied to /etc/olympos/target-ca.crt
+olympos_kv_references: []             # keyVault.references (list of {ref, scope})
+# PEM (certificate + key) of the service principal on the control node; only with olympos_azure_vm: false.
+olympos_sp_cert_path: ""
+
+# Where the package is copied to before it is installed from the file.
+olympos_package_dir: /var/tmp
+
+# readyz wait after the service started: 30 x 5 s.
+olympos_readyz_retries: 30
+olympos_readyz_delay: 5

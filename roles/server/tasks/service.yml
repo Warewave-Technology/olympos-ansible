@@ -1,0 +1,72 @@
+---
+# check-config runs as the service user before the service is (re)started: a bad configuration stops
+# the play and the running service keeps its old configuration (the handlers have not run yet).
+# The service principal variables normally come from /etc/olympos/environment through the unit; a
+# sudo shell does not read that file, so they are passed here.
+- name: Check the configuration
+  when: not olympos_skip_check_config | bool
+  vars:
+    olympos_check_config_env: >-
+      {{ {} if olympos_azure_vm | bool else
+         {'AZURE_TENANT_ID': olympos_tenant_id, 'AZURE_CLIENT_ID': olympos_sp_client_id,
+          'AZURE_CLIENT_CERTIFICATE_PATH': olympos_config_dir ~ '/sp.pem'} }}
+  block:
+    - name: Run olympos-server check-config
+      ansible.builtin.command:
+        argv: [olympos-server, check-config, -db]
+        chdir: "{{ olympos_state_dir }}"
+      become: true
+      become_user: olympos
+      environment: "{{ olympos_check_config_env }}"
+      register: olympos_check_config
+      changed_when: false
+      check_mode: false
+  rescue:
+    - name: Stop on a failed check-config
+      ansible.builtin.fail:
+        msg: >-
+          olympos-server check-config -db failed (run it by hand: sudo -u olympos olympos-server check-config -db):
+          {{ (olympos_check_config.stderr | default('') | trim) or (olympos_check_config.stdout | default('') | trim)
+          or (ansible_failed_result.msg | default('no output')) }}
+
+# Restarts and reloads queued by the file tasks happen here, after check-config and before the readiness wait.
+- name: Apply queued restarts and reloads
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start olympos-server
+  ansible.builtin.systemd_service:
+    name: olympos-server
+    enabled: true
+    state: started
+
+# olympos_skip_check_config is a test-only switch: with it the readyz wait is skipped too. The skip exists
+# for a VM whose Key Vault cannot be reached (tests/ uses a fake vault name), where the service starts,
+# fails at "load hmac key" and restarts, so /readyz can never pass.
+- name: Wait for /readyz
+  when: not olympos_skip_check_config | bool
+  block:
+    - name: Ask /readyz from the VM
+      ansible.builtin.uri:
+        url: "http://{{ olympos_metrics_listen }}/readyz"
+        status_code: 200
+      register: olympos_readyz
+      retries: "{{ olympos_readyz_retries }}"
+      delay: "{{ olympos_readyz_delay }}"
+      until: olympos_readyz.status | default(0) == 200
+      changed_when: false
+      check_mode: false
+  rescue:
+    - name: Read the service log
+      ansible.builtin.command:
+        argv: [journalctl, -u, olympos-server, -n, "40", --no-pager]
+      register: olympos_journal
+      changed_when: false
+      failed_when: false
+
+    - name: Stop when the service is not ready
+      ansible.builtin.fail:
+        msg: >-
+          olympos-server did not answer /readyz on {{ olympos_metrics_listen }} after
+          {{ olympos_readyz_retries * olympos_readyz_delay }} seconds. Last log lines
+          (journalctl -u olympos-server):
+          {{ olympos_journal.stdout | default('unavailable') }}
