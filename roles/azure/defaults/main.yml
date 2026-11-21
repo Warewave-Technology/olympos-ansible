@@ -1,0 +1,6 @@
+---
+# true: the server runs on an Azure VM and uses a user-assigned managed identity.
+# false: a service principal with a certificate (olympos_sp_cert_path).
+olympos_azure_vm: true
+# Resource group of the Azure VM; defaults to the group of the other resources.
+azure_vm_resource_group: "{{ azure_resource_group }}"

@@ -1,0 +1,49 @@
+---
+# Copy to inventory/<name>.yml (ignored by git) and fill in. One VM per inventory.
+all:
+  children:
+    olympos:
+      hosts:
+        olympos-vm:
+          # --- Target VM ---
+          ansible_host: 203.0.113.10        # IP or DNS name of the VM
+          ansible_user: azureuser           # SSH user with sudo rights
+
+          # --- Release ---
+          olympos_version: v0.1.0           # release tag to install; a newer tag than the VM has upgrades it
+
+          # --- Server identity ---
+          olympos_azure_vm: true            # true: user-assigned managed identity on an Azure VM; false: service principal
+          # olympos_sp_cert_path: ~/secrets/olympos-sp.pem  # PEM (cert + key) on the control node, only with olympos_azure_vm: false
+
+          # --- URLs and TLS ---
+          olympos_public_url: https://olympos.example.com    # public URL of the UI, must be https
+          olympos_gateway_url: olympos.example.com:8443      # host:port agents connect to
+          olympos_ui_port: 443              # port the UI listens on (default 443; below 1024 adds CAP_NET_BIND_SERVICE)
+          olympos_tls_cert_path: ~/secrets/olympos.crt       # UI TLS certificate (PEM) on the control node
+          olympos_tls_key_path: ~/secrets/olympos.key        # UI TLS private key (PEM) on the control node
+
+          # --- Administrators ---
+          olympos_admin_object_ids:         # Entra object IDs: bootstrapAdmins and enterprise app assignment
+            - 00000000-0000-0000-0000-000000000000
+
+          # --- Azure ---
+          azure_subscription_id: 00000000-0000-0000-0000-000000000000  # passed per az command, never `az account set`
+          azure_tenant_id: 00000000-0000-0000-0000-000000000000        # Entra tenant
+          azure_resource_group: rg-olympos  # resource group for the vault and identity
+          azure_location: westeurope        # region for new resources
+          azure_key_vault_name: kv-olympos  # Key Vault name (globally unique, 3-24 characters)
+          azure_identity_name: id-olympos   # user-assigned managed identity name
+          azure_vm_name: vm-olympos         # Azure VM that receives the identity
+          # azure_vm_resource_group: rg-vms # resource group of the VM (default: azure_resource_group)
+          azure_app_name: olympos           # Entra app registration display name (adopted if exactly one exists)
+          azure_sp_name: olympos-server     # service principal name, only with olympos_azure_vm: false
+          # azure_app_client_id: 00000000-0000-0000-0000-000000000000  # pin the Entra app instead of finding it by name
+
+          # --- Optional config ---
+          # olympos_slack_bot_token_ref: kv://olympos-slack-bot-token  # slack.botTokenRef
+          # olympos_dead_mans_switch_url: https://hc-ping.example.com/uuid  # deadMansSwitch.url
+          # olympos_target_ca_path: ~/secrets/target-ca.pem  # CA bundle on the control node -> targetTLS.caBundleFile
+          # olympos_kv_references: []       # extra Key Vault references passed through to the config
+          # olympos_extra_config: {}        # dict deep-merged into the `olympos:` section of config.yaml
+          # olympos_skip_check_config: false  # skip `olympos-server check-config -db` after install

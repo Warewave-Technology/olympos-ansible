@@ -1,0 +1,83 @@
+---
+# Play 1: the VM, read-only. Only facts are collected; nothing is changed.
+- name: Inspect the VM
+  hosts: olympos
+  gather_facts: true
+  become: false
+  tags: [always]
+  tasks:
+    - name: Map the CPU architecture to the release asset architecture
+      ansible.builtin.set_fact:
+        olympos_vm_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_architecture] }}"
+        olympos_vm_family: "{{ ansible_os_family | lower }}"
+      failed_when: ansible_architecture not in ['x86_64', 'aarch64'] or ansible_os_family not in ['Debian', 'RedHat']
+
+    - name: Read the installed olympos-server version (Debian family)
+      ansible.builtin.command: dpkg-query -W -f='${Version}' olympos-server
+      register: olympos_dpkg_query
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: olympos_vm_family == 'debian'
+
+    - name: Read the installed olympos-server version (RedHat family)
+      ansible.builtin.command: rpm -q --qf '%{VERSION}-%{RELEASE}' olympos-server  # noqa: command-instead-of-module
+      register: olympos_rpm_query
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: olympos_vm_family == 'redhat'
+
+    - name: Record the installed version, Debian family ("" when not installed)
+      ansible.builtin.set_fact:
+        olympos_installed_version: "{{ olympos_dpkg_query.stdout | trim if olympos_dpkg_query.rc == 0 else '' }}"
+      when: olympos_vm_family == 'debian'
+
+    - name: Record the installed version, RedHat family ("" when not installed)
+      ansible.builtin.set_fact:
+        olympos_installed_version: "{{ olympos_rpm_query.stdout | trim if olympos_rpm_query.rc == 0 else '' }}"
+      when: olympos_vm_family == 'redhat'
+
+    - name: Find the PostgreSQL client (PGDG and distro packages both provide /usr/bin/psql)
+      ansible.builtin.stat:
+        path: /usr/bin/psql
+      register: olympos_psql_stat
+
+    - name: Look for the Olympos migration table (needs PostgreSQL and database olympos)
+      ansible.builtin.command: >-
+        psql -d olympos -Atc "select to_regclass('goose_db_version')"
+      register: olympos_goose_query
+      become: true
+      become_user: postgres
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: olympos_psql_stat.stat.exists
+
+    - name: Record whether an Olympos database with data exists
+      ansible.builtin.set_fact:
+        olympos_db_has_data: >-
+          {{ olympos_goose_query is not skipped
+          and olympos_goose_query.rc == 0
+          and olympos_goose_query.stdout | trim == 'goose_db_version' }}
+
+# Play 2: runs per VM host but its tasks execute on the control node
+# (delegate_to: localhost inside the roles), so results land as facts on the VM host.
+# No `connection: local`: an inventory ansible_connection must keep working.
+- name: Release verification and Azure resources
+  hosts: olympos
+  gather_facts: false
+  become: false
+  roles:
+    - role: release
+      tags: [release]
+    - role: azure
+      tags: [azure]
+
+# Play 3: the VM.
+- name: Install and configure the Olympos server
+  hosts: olympos
+  become: true
+  roles:
+    - role: server
+      tags: [server]

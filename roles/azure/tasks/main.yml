@@ -1,0 +1,3 @@
+---
+- name: Placeholder until the azure role is implemented
+  ansible.builtin.meta: noop

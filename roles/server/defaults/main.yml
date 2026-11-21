@@ -1,0 +1,8 @@
+---
+olympos_azure_vm: true
+# Port the Olympos UI listens on (HTTPS, served by Olympos itself).
+olympos_ui_port: 443
+# Deep-merged into the `olympos:` section of /etc/olympos/config.yaml.
+olympos_extra_config: {}
+# Skip `olympos-server check-config -db` (only for a VM whose Key Vault is not reachable yet).
+olympos_skip_check_config: false

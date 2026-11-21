@@ -1,0 +1,3 @@
+---
+- name: Placeholder until the release role is implemented
+  ansible.builtin.meta: noop

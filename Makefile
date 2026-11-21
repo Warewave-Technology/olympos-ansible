@@ -1,0 +1,4 @@
+.PHONY: lint
+lint:
+	ansible-lint
+	ansible-playbook --syntax-check -i inventory/example.yml site.yml

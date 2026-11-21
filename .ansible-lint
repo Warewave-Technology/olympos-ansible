@@ -1,0 +1,7 @@
+---
+exclude_paths:
+  - .superpowers/
+  - .cache/
+skip_list:
+  # Inventory variable names are fixed by DESIGN.md (olympos_*, azure_*) and are shared by several roles.
+  - var-naming[no-role-prefix]
