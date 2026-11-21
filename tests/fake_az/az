@@ -1,0 +1,906 @@
+#!/usr/bin/env python3
+# FAKE_AZ_MARKER: tests/run_azure_cases.sh refuses to run unless `az` on PATH is this file.
+"""A fake Azure CLI for the azure role tests. Python 3 standard library only.
+
+It supports exactly the az subcommands and options the azure role uses and rejects anything else
+(exit 2, like az's argument parser), so a typo in the role fails the tests instead of passing silently.
+
+State lives in the JSON file $FAKE_AZ_STATE. Every call appends its argv as one JSON array per line to
+$FAKE_AZ_LOG. Secret values only ever reach the fake through a file named by --file (the role uses
+/dev/stdin), exactly as the real `az keyvault secret set --file` reads them.
+
+FAKE_AZ_FAIL='<substring>:<n>' makes the first n calls whose joined argv contains <substring> fail the
+way Key Vault answers while a new role assignment propagates: (Forbidden), exit 1.
+The state key "deny" (a list of substrings) makes matching Graph calls fail with
+Authorization_RequestDenied, as for an account without the needed Entra role.
+
+Errors and exit codes follow the real CLI (azure-cli 2.71, read from its source): az prints
+"ERROR: <message>" on stderr; a 404 from ARM or Key Vault exits 3 with "(<Code>) <message>";
+`az keyvault show --name` without --resource-group exits 1 with "The Vault '<name>' not found within
+subscription."; `az rest` failures exit 1 with "<HTTP reason>(<response body>)".
+"""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import sys
+import uuid
+
+GRAPH = "https://graph.microsoft.com/v1.0"
+GRAPH_APP_ID = "00000003-0000-0000-c000-000000000000"
+ROLE_NAMES = {
+    "12338af0-0e69-4776-bea7-57ae8d297424": "Key Vault Crypto User",
+    "b86a8fe4-44ce-4948-aee5-eccb2c155cd7": "Key Vault Secrets Officer",
+    "14b46e9e-c2b7-41b4-b07b-48a6ebf60603": "Key Vault Crypto Officer",
+}
+CRYPTO_OFFICER = "14b46e9e-c2b7-41b4-b07b-48a6ebf60603"
+SECRETS_OFFICER = "b86a8fe4-44ce-4948-aee5-eccb2c155cd7"
+
+SHORT = {
+    "-n": "--name", "-g": "--resource-group", "-l": "--location", "-o": "--output", "-f": "--file",
+    "-s": "--subscription", "-m": "--method", "-u": "--url", "-b": "--body",
+}
+GLOBAL_OPTS = {"--output", "--query", "--only-show-errors", "--debug", "--verbose", "--subscription"}
+# Commands that do not take --subscription (Microsoft Graph; tenant of the default subscription).
+NO_SUBSCRIPTION = ("ad",)
+
+
+class AzError(Exception):
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+def arm_not_found(code, message):
+    return AzError("({}) {}\nCode: {}\nMessage: {}".format(code, message, code, message), 3)
+
+
+def graph_rest_error(status, reason, code, message):
+    body = json.dumps({"error": {"code": code, "message": message,
+                                 "innerError": {"date": "2026-11-21T00:00:00", "request-id": str(uuid.uuid4())}}})
+    return AzError("{}({})".format(reason, body), 1), status
+
+
+def forbidden_kv(argv):
+    msg = ("Caller is not authorized to perform action on resource.\n"
+           "If role assignments, deny assignments or role definitions were changed recently, "
+           "please observe propagation time.")
+    return AzError("(Forbidden) {}\nCode: Forbidden\nMessage: {}".format(msg, msg), 1)
+
+
+# ---------------------------------------------------------------- state
+
+def load_state():
+    path = os.environ["FAKE_AZ_STATE"]
+    with open(path) as f:
+        return json.load(f)
+
+
+def save_state(state):
+    path = os.environ["FAKE_AZ_STATE"]
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def new_id():
+    return str(uuid.uuid4())
+
+
+# ---------------------------------------------------------------- argv parsing
+
+def parse(argv):
+    words = []
+    i = 0
+    while i < len(argv) and not argv[i].startswith("-"):
+        words.append(argv[i])
+        i += 1
+    opts = {}
+    cur = None
+    for tok in argv[i:]:
+        if tok.startswith("--") or tok in SHORT:
+            cur = SHORT.get(tok, tok)
+            if cur in opts:
+                raise AzError("fake az: option {} given twice".format(cur), 2)
+            opts[cur] = []
+        elif cur is None:
+            raise AzError("unrecognized arguments: {}".format(tok), 2)
+        else:
+            opts[cur].append(tok)
+    return tuple(words), opts
+
+
+def one(opts, name, required=True):
+    vals = opts.get(name)
+    if vals is None:
+        if required:
+            raise AzError("the following arguments are required: {}".format(name), 2)
+        return None
+    if len(vals) != 1:
+        raise AzError("fake az: {} takes exactly one value, got {!r}".format(name, vals), 2)
+    return vals[0]
+
+
+def flag(opts, name):
+    if name not in opts:
+        return False
+    if opts[name]:
+        raise AzError("fake az: {} takes no value".format(name), 2)
+    return True
+
+
+def tri(opts, name):
+    """--enable-x true|false"""
+    v = one(opts, name, required=False)
+    if v is None:
+        return None
+    if v.lower() not in ("true", "false"):
+        raise AzError("argument {}: invalid choice: '{}'".format(name, v), 2)
+    return v.lower() == "true"
+
+
+# ---------------------------------------------------------------- helpers
+
+def sub_of(state, opts, cmd):
+    sub = one(opts, "--subscription", required=False)
+    if cmd[0] not in NO_SUBSCRIPTION and sub is None and cmd != ("account", "show"):
+        # Not a real az error: the role must pass --subscription to every command that accepts it.
+        raise AzError("fake az: --subscription missing (global constraint: pass it on every call)", 2)
+    if sub is None:
+        sub = state["default_subscription"]
+    if sub not in state["subscriptions"]:
+        raise AzError("Subscription '{}' not found. Check the spelling and casing and try again.".format(sub), 1)
+    return sub
+
+
+def rg_id(sub, rg):
+    return "/subscriptions/{}/resourceGroups/{}".format(sub, rg)
+
+
+def vault_id(sub, v):
+    return "{}/providers/Microsoft.KeyVault/vaults/{}".format(rg_id(sub, v["resourceGroup"]), v["name"])
+
+
+def vault_obj(state, sub, v):
+    return {
+        "id": vault_id(sub, v),
+        "name": v["name"],
+        "location": v["location"],
+        "resourceGroup": v["resourceGroup"],
+        "type": "Microsoft.KeyVault/vaults",
+        "properties": {
+            "enableRbacAuthorization": v["enableRbacAuthorization"],
+            "enableSoftDelete": v["enableSoftDelete"],
+            # Real az shows null, not false, when purge protection was never turned on.
+            "enablePurgeProtection": True if v["enablePurgeProtection"] else None,
+            "softDeleteRetentionInDays": v.get("softDeleteRetentionInDays", 90),
+            "sku": {"family": "A", "name": v.get("sku", "premium")},
+            "tenantId": state["subscriptions"][sub]["tenantId"],
+            "vaultUri": "https://{}.vault.azure.net/".format(v["name"]),
+        },
+    }
+
+
+def get_vault(state, name):
+    v = state.get("vaults", {}).get(name)
+    if v is None:
+        # Real az: the vault host does not resolve.
+        raise AzError("Max retries exceeded attempting to connect to Vault. The Vault may not exist or you may "
+                      "need to flush your DNS cache and try again later.", 1)
+    return v
+
+
+def scope_parent_ok(assignment_scope, scope, inherited):
+    a = assignment_scope.rstrip("/").lower()
+    s = scope.rstrip("/").lower()
+    if a == s:
+        return True
+    return inherited and s.startswith(a + "/")
+
+
+def has_role(state, principal, role, scope):
+    return any(ra["principalId"] == principal and ra["roleDefinitionGuid"] == role
+               and scope_parent_ok(ra["scope"], scope, True)
+               for ra in state.get("role_assignments", []))
+
+
+def require_data_role(state, sub, vault, role):
+    user = state["signed_in_user"]["id"]
+    if not has_role(state, user, role, vault_id(sub, vault)):
+        raise forbidden_kv(None)
+
+
+def identity_id(sub, rg, name):
+    # Real az returns managed identity ids with a lower-case "resourcegroups".
+    return "/subscriptions/{}/resourcegroups/{}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{}".format(
+        sub, rg, name)
+
+
+def find_app(state, ident):
+    for a in state.get("apps", []):
+        if ident in (a["appId"], a["id"]):
+            return a
+    raise AzError("Resource '{}' does not exist or one of its queried reference-property objects are not "
+                  "present.".format(ident), 1)
+
+
+def public_app(a):
+    out = {k: v for k, v in a.items() if not k.startswith("_")}
+    out["passwordCredentials"] = [{k: v for k, v in c.items() if k != "secretText"}
+                                  for c in a.get("passwordCredentials", [])]
+    return out
+
+
+def find_sp_by_id(state, ident):
+    for s in state.get("sps", []):
+        if s["id"] == ident:
+            return s
+    return None
+
+
+def check_deny(state, argv, graph_rest=False):
+    joined = " ".join(argv)
+    for d in state.get("deny", []):
+        if d in joined:
+            if graph_rest:
+                raise graph_rest_error(403, "Forbidden", "Authorization_RequestDenied",
+                                       "Insufficient privileges to complete the operation.")[0]
+            raise AzError("Insufficient privileges to complete the operation.", 1)
+
+
+# ---------------------------------------------------------------- commands
+
+def c_account_show(state, opts, argv, sub):
+    s = state["subscriptions"][sub]
+    return {"id": sub, "name": s.get("name", "fake"), "tenantId": s["tenantId"],
+            "isDefault": sub == state["default_subscription"], "state": "Enabled",
+            "user": {"name": state["signed_in_user"]["userPrincipalName"], "type": "user"}}
+
+
+def c_signed_in_user(state, opts, argv, sub):
+    u = state["signed_in_user"]
+    return {"id": u["id"], "userPrincipalName": u["userPrincipalName"], "displayName": "Test User"}
+
+
+def c_group_show(state, opts, argv, sub):
+    name = one(opts, "--name")
+    g = state.get("resource_groups", {}).get(name)
+    if g is None:
+        raise arm_not_found("ResourceGroupNotFound", "Resource group '{}' could not be found.".format(name))
+    return {"id": rg_id(sub, name), "name": name, "location": g["location"],
+            "properties": {"provisioningState": "Succeeded"}, "type": "Microsoft.Resources/resourceGroups"}
+
+
+def c_group_create(state, opts, argv, sub):
+    name = one(opts, "--name")
+    loc = one(opts, "--location")
+    state.setdefault("resource_groups", {})[name] = {"location": loc}
+    return c_group_show(state, {"--name": [name]}, argv, sub)
+
+
+def c_keyvault_show(state, opts, argv, sub):
+    name = one(opts, "--name")
+    v = state.get("vaults", {}).get(name)
+    if v is None:
+        raise AzError("The Vault '{}' not found within subscription.".format(name), 1)
+    return vault_obj(state, sub, v)
+
+
+def c_keyvault_list_deleted(state, opts, argv, sub):
+    if one(opts, "--resource-type", required=False) not in (None, "vault"):
+        raise AzError("fake az: only --resource-type vault", 2)
+    out = []
+    for name, d in state.get("deleted_vaults", {}).items():
+        out.append({
+            "id": "/subscriptions/{}/providers/Microsoft.KeyVault/locations/{}/deletedVaults/{}".format(
+                sub, d["location"], name),
+            "name": name,
+            "type": "Microsoft.KeyVault/deletedVaults",
+            "properties": {"location": d["location"], "purgeProtectionEnabled": True,
+                           "vaultId": rg_id(sub, d["resourceGroup"]) + "/providers/Microsoft.KeyVault/vaults/" + name,
+                           "deletionDate": "2026-11-01T00:00:00+00:00",
+                           "scheduledPurgeDate": "2027-01-30T00:00:00+00:00"},
+        })
+    return out
+
+
+def c_keyvault_create(state, opts, argv, sub):
+    name = one(opts, "--name")
+    rg = one(opts, "--resource-group")
+    loc = one(opts, "--location")
+    if rg not in state.get("resource_groups", {}):
+        raise arm_not_found("ResourceGroupNotFound", "Resource group '{}' could not be found.".format(rg))
+    if name in state.get("deleted_vaults", {}):
+        raise AzError("(ConflictError) A vault with the same name already exists in deleted state. You need to "
+                      "either recover or purge existing deleted vault.", 1)
+    if name in state.get("vaults", {}):
+        raise AzError("(VaultAlreadyExists) The vault name '{}' is already in use.".format(name), 1)
+    v = {
+        "name": name, "resourceGroup": rg, "location": loc,
+        "enableRbacAuthorization": tri(opts, "--enable-rbac-authorization") is not False,
+        "enableSoftDelete": True,
+        "enablePurgeProtection": bool(tri(opts, "--enable-purge-protection")),
+        "softDeleteRetentionInDays": int(one(opts, "--retention-days", required=False) or 90),
+        "sku": one(opts, "--sku", required=False) or "standard",
+        "keys": {}, "secrets": {}, "deleted_keys": {}, "deleted_secrets": {},
+    }
+    state.setdefault("vaults", {})[name] = v
+    return vault_obj(state, sub, v)
+
+
+def key_obj(vault, name, k):
+    kid = "https://{}.vault.azure.net/keys/{}/{}".format(vault["name"], name, k["versions"][-1])
+    return {"key": {"kid": kid, "kty": k["kty"], "keyOps": k["ops"], "n": "fake", "e": "AQAB"},
+            "attributes": {"enabled": True, "recoveryLevel": "Recoverable"}, "managed": None, "tags": None}
+
+
+def c_key_show(state, opts, argv, sub):
+    vault = get_vault(state, one(opts, "--vault-name"))
+    name = one(opts, "--name")
+    require_data_role(state, sub, vault, CRYPTO_OFFICER)
+    k = vault["keys"].get(name)
+    if k is None:
+        raise arm_not_found("KeyNotFound", "A key with (name/id) {} was not found in this key vault. If you "
+                            "recently deleted this key you may be able to recover it using the correct recovery "
+                            "command. For help resolving this issue, please see "
+                            "https://go.microsoft.com/fwlink/?linkid=2125182".format(name))
+    return key_obj(vault, name, k)
+
+
+def c_key_show_deleted(state, opts, argv, sub):
+    vault = get_vault(state, one(opts, "--vault-name"))
+    name = one(opts, "--name")
+    require_data_role(state, sub, vault, CRYPTO_OFFICER)
+    if name not in vault["deleted_keys"]:
+        raise arm_not_found("KeyNotFound", "Deleted Key not found")
+    return {"recoveryId": "https://{}.vault.azure.net/deletedkeys/{}".format(vault["name"], name),
+            "key": {"kid": "https://{}.vault.azure.net/keys/{}/x".format(vault["name"], name)}}
+
+
+def c_key_create(state, opts, argv, sub):
+    vault = get_vault(state, one(opts, "--vault-name"))
+    name = one(opts, "--name")
+    require_data_role(state, sub, vault, CRYPTO_OFFICER)
+    if name in vault["deleted_keys"]:
+        raise AzError("(Conflict) Key {} is currently in a deleted but recoverable state, and its name cannot be "
+                      "reused; in this state, the key can only be recovered or purged.".format(name), 1)
+    k = vault["keys"].setdefault(name, {"versions": []})
+    k["kty"] = one(opts, "--kty")
+    k["size"] = int(one(opts, "--size"))
+    k["ops"] = opts.get("--ops", [])
+    k["versions"].append(uuid.uuid4().hex)
+    return key_obj(vault, name, k)
+
+
+def secret_obj(vault, name, s, with_value=True):
+    out = {"id": "https://{}.vault.azure.net/secrets/{}/{}".format(vault["name"], name, s["versions"][-1]),
+           "name": name, "attributes": {"enabled": True, "recoveryLevel": "Recoverable"},
+           "contentType": s.get("contentType"), "tags": s.get("tags", {})}
+    if with_value:
+        out["value"] = s["value"]
+    return out
+
+
+def c_secret_show(state, opts, argv, sub):
+    vault = get_vault(state, one(opts, "--vault-name"))
+    name = one(opts, "--name")
+    require_data_role(state, sub, vault, SECRETS_OFFICER)
+    s = vault["secrets"].get(name)
+    if s is None:
+        raise arm_not_found("SecretNotFound", "A secret with (name/id) {} was not found in this key vault. If "
+                            "you recently deleted this secret you may be able to recover it using the correct "
+                            "recovery command. For help resolving this issue, please see "
+                            "https://go.microsoft.com/fwlink/?linkid=2125182".format(name))
+    return secret_obj(vault, name, s)
+
+
+def c_secret_show_deleted(state, opts, argv, sub):
+    vault = get_vault(state, one(opts, "--vault-name"))
+    name = one(opts, "--name")
+    require_data_role(state, sub, vault, SECRETS_OFFICER)
+    if name not in vault["deleted_secrets"]:
+        raise arm_not_found("SecretNotFound", "Deleted Secret not found")
+    return {"recoveryId": "https://{}.vault.azure.net/deletedsecrets/{}".format(vault["name"], name),
+            "name": name}
+
+
+def c_secret_set(state, opts, argv, sub):
+    vault = get_vault(state, one(opts, "--vault-name"))
+    name = one(opts, "--name")
+    value = one(opts, "--value", required=False)
+    path = one(opts, "--file", required=False)
+    if (value is None) == (path is None):
+        raise AzError("incorrect usage: [Required] --value VALUE | --file PATH", 1)
+    source = "value"
+    if path is not None:
+        # Like the real validator: the whole file, as text, nothing stripped.
+        with open(os.path.expanduser(path)) as f:
+            value = f.read()
+        source = "file:" + path
+    require_data_role(state, sub, vault, SECRETS_OFFICER)
+    if name in vault["deleted_secrets"]:
+        raise AzError("(Conflict) Secret {} is currently in a deleted but recoverable state, and its name cannot "
+                      "be reused; in this state, the secret can only be recovered or purged.".format(name), 1)
+    s = vault["secrets"].setdefault(name, {"versions": []})
+    s["value"] = value
+    s["source"] = source
+    s["tags"] = {"file-encoding": "utf-8"}
+    s["versions"].append(uuid.uuid4().hex)
+    return secret_obj(vault, name, s)
+
+
+def resolve_scope(state, sub, scope):
+    m = re.match(r"^/subscriptions/([^/]+)/resourceGroups/([^/]+)/providers/Microsoft\.KeyVault/vaults/([^/]+)"
+                 r"(?:/keys/([^/]+))?$", scope, re.I)
+    if not m or m.group(1) != sub:
+        raise AzError("fake az: unsupported scope {}".format(scope), 2)
+    v = state.get("vaults", {}).get(m.group(3))
+    if v is None or v["resourceGroup"].lower() != m.group(2).lower():
+        raise arm_not_found("ResourceNotFound", "The Resource 'Microsoft.KeyVault/vaults/{}' under resource group "
+                            "'{}' was not found.".format(m.group(3), m.group(2)))
+    if m.group(4) and m.group(4) not in v["keys"]:
+        raise arm_not_found("ResourceNotFound", "The Resource 'Microsoft.KeyVault/vaults/{}/keys/{}' was not "
+                            "found.".format(m.group(3), m.group(4)))
+
+
+def ra_obj(sub, ra):
+    return {"id": "{}/providers/Microsoft.Authorization/roleAssignments/{}".format(ra["scope"], ra["name"]),
+            "name": ra["name"], "principalId": ra["principalId"], "principalType": ra["principalType"],
+            "roleDefinitionId": "/subscriptions/{}/providers/Microsoft.Authorization/roleDefinitions/{}".format(
+                sub, ra["roleDefinitionGuid"]),
+            "roleDefinitionName": ROLE_NAMES.get(ra["roleDefinitionGuid"], "?"), "scope": ra["scope"]}
+
+
+def c_role_list(state, opts, argv, sub):
+    scope = one(opts, "--scope")
+    role = one(opts, "--role")
+    inherited = flag(opts, "--include-inherited")
+    return [ra_obj(sub, ra) for ra in state.get("role_assignments", [])
+            if ra["roleDefinitionGuid"] == role and scope_parent_ok(ra["scope"], scope, inherited)]
+
+
+def c_role_create(state, opts, argv, sub):
+    scope = one(opts, "--scope")
+    role = one(opts, "--role")
+    principal = one(opts, "--assignee-object-id")
+    ptype = one(opts, "--assignee-principal-type")
+    if role not in ROLE_NAMES:
+        raise AzError("Role '{}' doesn't exist.".format(role), 1)
+    if ptype not in ("User", "ServicePrincipal", "Group", "ForeignGroup"):
+        raise AzError("argument --assignee-principal-type: invalid choice", 2)
+    resolve_scope(state, sub, scope)
+    ra = {"name": new_id(), "scope": scope, "roleDefinitionGuid": role, "principalId": principal,
+          "principalType": ptype}
+    state.setdefault("role_assignments", []).append(ra)
+    return ra_obj(sub, ra)
+
+
+def ident_obj(state, sub, key, i):
+    rg, name = key.split("/")
+    return {"id": identity_id(sub, rg, name), "name": name, "resourceGroup": rg, "location": i["location"],
+            "clientId": i["clientId"], "principalId": i["principalId"],
+            "tenantId": state["subscriptions"][sub]["tenantId"],
+            "type": "Microsoft.ManagedIdentity/userAssignedIdentities"}
+
+
+def c_identity_show(state, opts, argv, sub):
+    rg = one(opts, "--resource-group")
+    name = one(opts, "--name")
+    if rg not in state.get("resource_groups", {}):
+        raise arm_not_found("ResourceGroupNotFound", "Resource group '{}' could not be found.".format(rg))
+    i = state.get("identities", {}).get(rg + "/" + name)
+    if i is None:
+        raise arm_not_found("ResourceNotFound", "The Resource 'Microsoft.ManagedIdentity/userAssignedIdentities/{}' "
+                            "under resource group '{}' was not found. For more details please go to "
+                            "https://aka.ms/ARMResourceNotFoundFix".format(name, rg))
+    return ident_obj(state, sub, rg + "/" + name, i)
+
+
+def c_identity_create(state, opts, argv, sub):
+    rg = one(opts, "--resource-group")
+    name = one(opts, "--name")
+    loc = one(opts, "--location", required=False)
+    if rg not in state.get("resource_groups", {}):
+        raise arm_not_found("ResourceGroupNotFound", "Resource group '{}' could not be found.".format(rg))
+    i = {"location": loc or state["resource_groups"][rg]["location"], "clientId": new_id(), "principalId": new_id()}
+    state.setdefault("identities", {})[rg + "/" + name] = i
+    # The identity's service principal in Entra (object id = principalId).
+    state.setdefault("sps", []).append({"id": i["principalId"], "appId": i["clientId"], "displayName": name,
+                                        "servicePrincipalType": "ManagedIdentity",
+                                        "appRoleAssignmentRequired": False, "appRoles": [],
+                                        "oauth2PermissionScopes": []})
+    return ident_obj(state, sub, rg + "/" + name, i)
+
+
+def get_vm(state, opts):
+    rg = one(opts, "--resource-group")
+    name = one(opts, "--name")
+    vm = state.get("vms", {}).get(rg + "/" + name)
+    if vm is None:
+        raise arm_not_found("ResourceNotFound", "The Resource 'Microsoft.Compute/virtualMachines/{}' under "
+                            "resource group '{}' was not found. For more details please go to "
+                            "https://aka.ms/ARMResourceNotFoundFix".format(name, rg))
+    return vm
+
+
+def vm_identity_obj(state, vm):
+    ids = vm.get("userAssignedIdentities", [])
+    if not ids and not vm.get("systemAssigned"):
+        return None  # real az prints nothing: the VM's identity property is null
+    uai = {}
+    for i in ids:
+        # Real ARM returns the keys with "resourceGroups"; compare case-insensitively.
+        key = i.replace("/resourcegroups/", "/resourceGroups/")
+        ident = next((v for k, v in state.get("identities", {}).items()
+                      if i.lower().endswith("/" + k.split("/")[1].lower())), {})
+        uai[key] = {"clientId": ident.get("clientId"), "principalId": ident.get("principalId")}
+    types = (["SystemAssigned"] if vm.get("systemAssigned") else []) + (["UserAssigned"] if ids else [])
+    return {"type": ", ".join(types), "principalId": None, "tenantId": None, "userAssignedIdentities": uai or None}
+
+
+def c_vm_identity_show(state, opts, argv, sub):
+    return vm_identity_obj(state, get_vm(state, opts))
+
+
+def c_vm_identity_assign(state, opts, argv, sub):
+    vm = get_vm(state, opts)
+    ids = opts.get("--identities") or []
+    if not ids:
+        raise AzError("fake az: the role must pass --identities (the default is [system])", 2)
+    known = {identity_id(sub, *k.split("/")).lower() for k in state.get("identities", {})}
+    for i in ids:
+        if i.lower() not in known:
+            raise arm_not_found("ResourceNotFound", "The Resource '{}' was not found.".format(i))
+        if i.lower() not in [x.lower() for x in vm.setdefault("userAssignedIdentities", [])]:
+            vm["userAssignedIdentities"].append(i)
+    out = vm_identity_obj(state, vm)
+    return {"systemAssignedIdentity": "", "userAssignedIdentities": out["userAssignedIdentities"]}
+
+
+def c_app_list(state, opts, argv, sub):
+    name = one(opts, "--display-name", required=False)
+    app_id = one(opts, "--app-id", required=False)
+    if (name is None) == (app_id is None):
+        raise AzError("fake az: use exactly one of --display-name / --app-id", 2)
+    apps = state.get("apps", [])
+    if name is not None:
+        # Real az: startswith(displayName,'<name>')
+        apps = [a for a in apps if a["displayName"].startswith(name)]
+    else:
+        apps = [a for a in apps if a["appId"] == app_id]
+    return [public_app(a) for a in apps]
+
+
+def new_app(display_name, audience=None):
+    return {"id": new_id(), "appId": new_id(), "displayName": display_name,
+            "signInAudience": audience or "AzureADMyOrg",
+            "web": {"redirectUris": [], "homePageUrl": None, "logoutUrl": None,
+                    "implicitGrantSettings": {"enableIdTokenIssuance": False, "enableAccessTokenIssuance": False}},
+            "requiredResourceAccess": [], "passwordCredentials": [], "keyCredentials": []}
+
+
+def apply_app_update(a, opts):
+    if "--web-redirect-uris" in opts:
+        a["web"]["redirectUris"] = list(opts["--web-redirect-uris"])
+    idt = tri(opts, "--enable-id-token-issuance")
+    if idt is not None:
+        a["web"]["implicitGrantSettings"]["enableIdTokenIssuance"] = idt
+    aud = one(opts, "--sign-in-audience", required=False)
+    if aud is not None:
+        a["signInAudience"] = aud
+
+
+def c_app_create(state, opts, argv, sub):
+    name = one(opts, "--display-name")
+    same = [a for a in state.get("apps", []) if a["displayName"] == name]
+    if len(same) > 1:
+        raise AzError("More than one application have the same display name '{}'".format(name), 1)
+    if same:
+        # Real az patches an existing app with that display name instead of creating one.
+        a = same[0]
+        a["_patched_by_create"] = True
+    else:
+        a = new_app(name, one(opts, "--sign-in-audience", required=False))
+        state.setdefault("apps", []).append(a)
+    apply_app_update(a, opts)
+    return public_app(a)
+
+
+def c_app_update(state, opts, argv, sub):
+    a = find_app(state, one(opts, "--id"))
+    apply_app_update(a, opts)
+    return None
+
+
+def c_app_permission_add(state, opts, argv, sub):
+    a = find_app(state, one(opts, "--id"))
+    api = one(opts, "--api")
+    perms = opts.get("--api-permissions") or []
+    if not perms:
+        raise AzError("the following arguments are required: --api-permissions", 2)
+    access = []
+    for p in perms:
+        pid, _, ptype = p.partition("=")
+        if ptype not in ("Scope", "Role"):
+            raise AzError("Usage error: Please provide both permission id and type", 1)
+        access.append({"id": pid, "type": ptype})
+    rra = next((r for r in a["requiredResourceAccess"] if r["resourceAppId"] == api), None)
+    if rra:
+        rra["resourceAccess"] += access  # real az appends without de-duplicating
+    else:
+        a["requiredResourceAccess"].append({"resourceAppId": api, "resourceAccess": access})
+    sys.stderr.write("WARNING: Invoking `az ad app permission grant --id {} --api {}` is needed to make the "
+                     "change effective\n".format(one(opts, "--id"), api))
+    return None
+
+
+def sp_for_app(state, app_id):
+    return next((s for s in state.get("sps", []) if s["appId"] == app_id), None)
+
+
+def c_list_grants(state, opts, argv, sub):
+    ident = one(opts, "--id")
+    sp = sp_for_app(state, ident) or find_sp_by_id(state, ident)
+    if sp is None:
+        raise AzError("Service principal '{}' doesn't exist".format(ident), 1)
+    return [g for g in state.get("grants", []) if g["clientId"] == sp["id"]]
+
+
+def c_admin_consent(state, opts, argv, sub):
+    a = find_app(state, one(opts, "--id"))
+    check_deny(state, argv, graph_rest=True)  # real: a raw request to the Entra portal API
+    sp = sp_for_app(state, a["appId"])
+    if sp is None:
+        raise AzError("Bad Request({\"message\":\"service principal missing\"})", 1)
+    for rra in a["requiredResourceAccess"]:
+        res = sp_for_app(state, rra["resourceAppId"])
+        scopes = {s["id"]: s["value"] for s in res.get("oauth2PermissionScopes", [])}
+        values = [scopes[r["id"]] for r in rra["resourceAccess"] if r["type"] == "Scope" and r["id"] in scopes]
+        grants = state.setdefault("grants", [])
+        grants[:] = [g for g in grants if not (g["clientId"] == sp["id"] and g["resourceId"] == res["id"]
+                                               and g["consentType"] == "AllPrincipals")]
+        grants.append({"id": new_id(), "clientId": sp["id"], "consentType": "AllPrincipals", "principalId": None,
+                       "resourceId": res["id"], "scope": " ".join(values)})
+    return None
+
+
+def thumbprint_of(pem_text):
+    m = re.search(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", pem_text, re.S)
+    if not m:
+        raise AzError("fake az: --cert file holds no certificate", 1)
+    der = base64.b64decode("".join(m.group(1).split()))
+    return hashlib.sha1(der).hexdigest().upper()
+
+
+def c_credential_reset(state, opts, argv, sub):
+    a = find_app(state, one(opts, "--id"))
+    append = flag(opts, "--append")
+    display = one(opts, "--display-name", required=False)
+    cert = one(opts, "--cert", required=False)
+    years = one(opts, "--years", required=False)
+    end_date = one(opts, "--end-date", required=False)
+    if years and end_date:
+        raise AzError("usage error: --years | --end-date", 1)
+    if not append:
+        # Real az deletes every existing password first.
+        a["passwordCredentials"] = []
+    if cert is None:
+        secret = "fakepw~" + uuid.uuid4().hex + "." + uuid.uuid4().hex[:8]
+        a["passwordCredentials"].append({"keyId": new_id(), "displayName": display, "secretText": secret,
+                                         "years": years, "endDateTime": end_date})
+        sys.stderr.write("WARNING: The output includes credentials that you must protect.\n")
+        return {"appId": a["appId"], "password": secret, "tenant": state["tenant_id"]}
+    if not cert.startswith("@"):
+        raise AzError("fake az: the role passes the certificate as @<file>", 2)
+    with open(os.path.expanduser(cert[1:])) as f:
+        text = f.read()
+    if "PRIVATE KEY" in text:
+        raise AzError("fake az: the --cert file contains a private key (az: 'Do not include the private key')", 1)
+    a["keyCredentials"].append({"keyId": new_id(), "displayName": display, "type": "AsymmetricX509Cert",
+                                "usage": "Verify", "customKeyIdentifier": thumbprint_of(text),
+                                "endDateTime": end_date})
+    return {"appId": a["appId"], "password": None, "tenant": state["tenant_id"]}
+
+
+def c_credential_list(state, opts, argv, sub):
+    a = find_app(state, one(opts, "--id"))
+    if flag(opts, "--cert"):
+        return a["keyCredentials"]
+    return public_app(a)["passwordCredentials"]
+
+
+def c_sp_list(state, opts, argv, sub):
+    flt = one(opts, "--filter")
+    m = re.fullmatch(r"appId eq '([^']+)'", flt)
+    if not m:
+        raise AzError("fake az: unsupported --filter {}".format(flt), 2)
+    return [s for s in state.get("sps", []) if s["appId"] == m.group(1)]
+
+
+def c_sp_create(state, opts, argv, sub):
+    a = find_app(state, one(opts, "--id"))
+    if sp_for_app(state, a["appId"]):
+        raise AzError("Another object with the same value for property servicePrincipalNames already exists.", 1)
+    sp = {"id": new_id(), "appId": a["appId"], "displayName": a["displayName"],
+          "servicePrincipalType": "Application", "appRoleAssignmentRequired": False, "appRoles": [],
+          "oauth2PermissionScopes": []}
+    state.setdefault("sps", []).append(sp)
+    return sp
+
+
+def c_sp_update(state, opts, argv, sub):
+    sp = find_sp_by_id(state, one(opts, "--id"))
+    if sp is None:
+        raise AzError("Resource '{}' does not exist.".format(one(opts, "--id")), 1)
+    for s in opts.get("--set") or []:
+        k, _, v = s.partition("=")
+        if k != "appRoleAssignmentRequired":
+            raise AzError("fake az: only --set appRoleAssignmentRequired=<bool>", 2)
+        sp[k] = json.loads(v)
+    return None
+
+
+def c_rest(state, opts, argv, sub):
+    method = (one(opts, "--method", required=False) or "get").lower()
+    url = one(opts, "--url")
+    m = re.fullmatch(re.escape(GRAPH) + r"/servicePrincipals/([^/?]+)/(appRoleAssignedTo|appRoleAssignments)", url)
+    if not m:
+        raise AzError("fake az: unsupported --url {}".format(url), 2)
+    sp_id, kind = m.group(1), m.group(2)
+    if find_sp_by_id(state, sp_id) is None:
+        raise graph_rest_error(404, "Not Found", "Request_ResourceNotFound",
+                               "Resource '{}' does not exist or one of its queried reference-property objects "
+                               "are not present.".format(sp_id))[0]
+    ras = state.setdefault("app_role_assignments", [])
+    if method == "get":
+        if "--body" in opts:
+            raise AzError("fake az: GET with a body", 2)
+        key = "resourceId" if kind == "appRoleAssignedTo" else "principalId"
+        return {"@odata.context": "fake", "value": [r for r in ras if r[key] == sp_id]}
+    if method != "post":
+        raise AzError("fake az: only get/post", 2)
+    check_deny(state, argv, graph_rest=True)
+    body = json.loads(one(opts, "--body"))
+    if set(body) != {"principalId", "resourceId", "appRoleId"}:
+        raise graph_rest_error(400, "Bad Request", "Request_BadRequest", "Invalid body {}".format(body))[0]
+    if kind == "appRoleAssignedTo" and body["resourceId"] != sp_id:
+        raise graph_rest_error(400, "Bad Request", "Request_BadRequest", "resourceId must be the URL's id")[0]
+    if kind == "appRoleAssignments" and body["principalId"] != sp_id:
+        raise graph_rest_error(400, "Bad Request", "Request_BadRequest", "principalId must be the URL's id")[0]
+    principal_ok = body["principalId"] in state.get("users", []) or find_sp_by_id(state, body["principalId"])
+    resource = find_sp_by_id(state, body["resourceId"])
+    if not principal_ok or resource is None:
+        raise graph_rest_error(404, "Not Found", "Request_ResourceNotFound",
+                               "Resource does not exist or one of its queried reference-property objects are "
+                               "not present.")[0]
+    role_ids = [r["id"] for r in resource.get("appRoles", [])] + ["00000000-0000-0000-0000-000000000000"]
+    if body["appRoleId"] not in role_ids:
+        raise graph_rest_error(400, "Bad Request", "Request_BadRequest",
+                               "Permission being assigned was not found on application")[0]
+    if any(r["principalId"] == body["principalId"] and r["resourceId"] == body["resourceId"]
+           and r["appRoleId"] == body["appRoleId"] for r in ras):
+        raise graph_rest_error(400, "Bad Request", "Request_BadRequest",
+                               "Permission being assigned already exists on the object")[0]
+    ra = dict(body, id=new_id())
+    ras.append(ra)
+    return ra
+
+
+COMMANDS = {
+    ("account", "show"): (c_account_show, set()),
+    ("ad", "signed-in-user", "show"): (c_signed_in_user, set()),
+    ("group", "show"): (c_group_show, {"--name"}),
+    ("group", "create"): (c_group_create, {"--name", "--location"}),
+    ("keyvault", "show"): (c_keyvault_show, {"--name"}),
+    ("keyvault", "list-deleted"): (c_keyvault_list_deleted, {"--resource-type"}),
+    ("keyvault", "create"): (c_keyvault_create, {"--name", "--resource-group", "--location", "--sku",
+                                                 "--enable-rbac-authorization", "--enable-purge-protection",
+                                                 "--retention-days"}),
+    ("keyvault", "key", "show"): (c_key_show, {"--vault-name", "--name"}),
+    ("keyvault", "key", "show-deleted"): (c_key_show_deleted, {"--vault-name", "--name"}),
+    ("keyvault", "key", "create"): (c_key_create, {"--vault-name", "--name", "--kty", "--size", "--ops"}),
+    ("keyvault", "secret", "show"): (c_secret_show, {"--vault-name", "--name"}),
+    ("keyvault", "secret", "show-deleted"): (c_secret_show_deleted, {"--vault-name", "--name"}),
+    ("keyvault", "secret", "set"): (c_secret_set, {"--vault-name", "--name", "--value", "--file"}),
+    ("role", "assignment", "list"): (c_role_list, {"--scope", "--role", "--include-inherited"}),
+    ("role", "assignment", "create"): (c_role_create, {"--scope", "--role", "--assignee-object-id",
+                                                       "--assignee-principal-type"}),
+    ("identity", "show"): (c_identity_show, {"--resource-group", "--name"}),
+    ("identity", "create"): (c_identity_create, {"--resource-group", "--name", "--location"}),
+    ("vm", "identity", "show"): (c_vm_identity_show, {"--resource-group", "--name"}),
+    ("vm", "identity", "assign"): (c_vm_identity_assign, {"--resource-group", "--name", "--identities"}),
+    ("ad", "app", "list"): (c_app_list, {"--display-name", "--app-id"}),
+    ("ad", "app", "create"): (c_app_create, {"--display-name", "--sign-in-audience"}),
+    ("ad", "app", "update"): (c_app_update, {"--id", "--web-redirect-uris", "--enable-id-token-issuance"}),
+    ("ad", "app", "permission", "add"): (c_app_permission_add, {"--id", "--api", "--api-permissions"}),
+    ("ad", "app", "permission", "list-grants"): (c_list_grants, {"--id"}),
+    ("ad", "app", "permission", "admin-consent"): (c_admin_consent, {"--id"}),
+    ("ad", "app", "credential", "reset"): (c_credential_reset, {"--id", "--append", "--display-name", "--years",
+                                                                "--cert", "--end-date"}),
+    ("ad", "app", "credential", "list"): (c_credential_list, {"--id", "--cert"}),
+    ("ad", "sp", "list"): (c_sp_list, {"--filter"}),
+    ("ad", "sp", "create"): (c_sp_create, {"--id"}),
+    ("ad", "sp", "update"): (c_sp_update, {"--id", "--set"}),
+    ("rest",): (c_rest, {"--method", "--url", "--body"}),
+}
+
+
+def query(obj, q):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*", q):
+        raise AzError("fake az: unsupported --query {!r} (only dotted names)".format(q), 2)
+    for part in q.split("."):
+        obj = obj.get(part) if isinstance(obj, dict) else None
+    return obj
+
+
+def render(obj, opts):
+    q = one(opts, "--query", required=False)
+    if q is not None:
+        obj = query(obj, q)
+    out = one(opts, "--output", required=False) or "json"
+    if out == "none" or obj is None:
+        return ""
+    if out == "tsv":
+        if isinstance(obj, (dict, list)):
+            raise AzError("fake az: tsv of a structure is not used by the role", 2)
+        if isinstance(obj, bool):
+            return ("True" if obj else "False") + "\n"
+        return "{}\n".format(obj)
+    if out == "json":
+        return json.dumps(obj, indent=2) + "\n"
+    raise AzError("fake az: unsupported --output {}".format(out), 2)
+
+
+def fail_injected(state, argv):
+    spec = os.environ.get("FAKE_AZ_FAIL")
+    if not spec:
+        return False
+    substr, _, n = spec.rpartition(":")
+    joined = " ".join(argv)
+    if substr not in joined:
+        return False
+    counts = state.setdefault("_fail_counts", {})
+    if counts.get(substr, 0) >= int(n):
+        return False
+    counts[substr] = counts.get(substr, 0) + 1
+    return True
+
+
+def main(argv):
+    log = os.environ.get("FAKE_AZ_LOG")
+    if log:
+        with open(log, "a") as f:
+            f.write(json.dumps(argv) + "\n")
+    state = load_state()
+    try:
+        cmd, opts = parse(argv)
+        if cmd not in COMMANDS:
+            raise AzError("fake az: '{}' is not supported".format(" ".join(cmd)), 2)
+        func, allowed = COMMANDS[cmd]
+        unknown = set(opts) - allowed - GLOBAL_OPTS
+        if unknown:
+            raise AzError("unrecognized arguments: {}".format(" ".join(sorted(unknown))), 2)
+        if cmd[0] in NO_SUBSCRIPTION and "--subscription" in opts:
+            raise AzError("unrecognized arguments: --subscription", 2)
+        sub = sub_of(state, opts, cmd)
+        if fail_injected(state, argv):
+            save_state(state)
+            raise forbidden_kv(argv)
+        if cmd[0] == "ad" and cmd[-1] != "admin-consent":
+            check_deny(state, argv)
+        result = func(state, opts, argv, sub)
+        text = render(result, opts)
+        save_state(state)
+        sys.stdout.write(text)
+        return 0
+    except AzError as e:
+        sys.stderr.write("ERROR: {}\n".format(e.message))
+        return e.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

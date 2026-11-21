@@ -1,0 +1,688 @@
+{
+  "_comment": [
+    "Cases for tests/run_azure_cases.sh. Each case: the fake az state (base_state with the case's top-level",
+    "keys replaced), the extra vars (base_vars updated with the case's vars), and what must come out.",
+    "expect: ok (playbook rc 0 or not), output / output_not (substrings of the ansible output),",
+    "log / log_not (substrings of any logged az argv, joined with spaces), log_count (exact counts),",
+    "no_writes (no create/set/assign/update/POST call at all), checks (named state checks in azure_cases.py).",
+    "then: further runs on the resulting state, each with its own expect (and check_mode / vars).",
+    "Placeholders: @CERT_PEM@ is a fresh cert + key PEM made per run."
+  ],
+  "base_vars": {
+    "azure_subscription_id": "11111111-1111-4111-8111-111111111111",
+    "azure_tenant_id": "22222222-2222-4222-8222-222222222222",
+    "azure_resource_group": "rg-olympos",
+    "azure_location": "westeurope",
+    "azure_key_vault_name": "kv-olympos-test",
+    "azure_identity_name": "id-olympos",
+    "azure_vm_name": "vm-olympos",
+    "azure_vm_resource_group": "rg-vms",
+    "azure_app_name": "olympos",
+    "azure_sp_name": "olympos-server",
+    "olympos_public_url": "https://olympos.example.com",
+    "olympos_admin_object_ids": [
+      "aaaaaaaa-0000-4000-8000-000000000001",
+      "aaaaaaaa-0000-4000-8000-000000000002"
+    ],
+    "olympos_azure_vm": true,
+    "olympos_db_has_data": false,
+    "olympos_azure_retry_delay": 0
+  },
+  "base_state": {
+    "tenant_id": "22222222-2222-4222-8222-222222222222",
+    "default_subscription": "11111111-1111-4111-8111-111111111111",
+    "subscriptions": {
+      "11111111-1111-4111-8111-111111111111": {
+        "name": "olympos-test",
+        "tenantId": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    "signed_in_user": {
+      "id": "99999999-0000-4000-8000-000000000009",
+      "userPrincipalName": "owner@example.com"
+    },
+    "users": [
+      "99999999-0000-4000-8000-000000000009",
+      "aaaaaaaa-0000-4000-8000-000000000001",
+      "aaaaaaaa-0000-4000-8000-000000000002"
+    ],
+    "resource_groups": {
+      "rg-vms": {
+        "location": "westeurope"
+      }
+    },
+    "vms": {
+      "rg-vms/vm-olympos": {
+        "userAssignedIdentities": []
+      }
+    },
+    "vaults": {},
+    "deleted_vaults": {},
+    "role_assignments": [],
+    "identities": {},
+    "apps": [],
+    "sps": [
+      {
+        "id": "6a000000-0000-4000-8000-000000000006",
+        "appId": "00000003-0000-0000-c000-000000000000",
+        "displayName": "Microsoft Graph",
+        "servicePrincipalType": "Application",
+        "appRoleAssignmentRequired": false,
+        "appRoles": [
+          {
+            "id": "f0000000-0000-4000-8000-0000000000a1",
+            "value": "User.Read.All",
+            "allowedMemberTypes": [
+              "Application"
+            ]
+          },
+          {
+            "id": "f0000000-0000-4000-8000-0000000000a2",
+            "value": "User.ReadBasic.All",
+            "allowedMemberTypes": [
+              "Application"
+            ]
+          }
+        ],
+        "oauth2PermissionScopes": [
+          {
+            "id": "e0000000-0000-4000-8000-0000000000b1",
+            "value": "openid",
+            "type": "User"
+          },
+          {
+            "id": "e0000000-0000-4000-8000-0000000000b2",
+            "value": "profile",
+            "type": "User"
+          },
+          {
+            "id": "e0000000-0000-4000-8000-0000000000b3",
+            "value": "email",
+            "type": "User"
+          },
+          {
+            "id": "e0000000-0000-4000-8000-0000000000b4",
+            "value": "User.Read",
+            "type": "User"
+          }
+        ]
+      }
+    ],
+    "app_role_assignments": [],
+    "grants": [],
+    "deny": []
+  },
+  "cases": [
+    {
+      "name": "fresh",
+      "expect": {
+        "ok": true,
+        "checks": [
+          "fresh_world",
+          "azure_vm_identity"
+        ]
+      },
+      "then": [
+        {
+          "expect": {
+            "ok": true,
+            "no_writes": true,
+            "output": [
+              "changed=0"
+            ],
+            "checks": [
+              "fresh_world",
+              "azure_vm_identity"
+            ]
+          }
+        },
+        {
+          "check_mode": true,
+          "expect": {
+            "ok": true,
+            "no_writes": true,
+            "output": [
+              "changed=0"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "check-mode-fresh",
+      "check_mode": true,
+      "expect": {
+        "ok": true,
+        "no_writes": true,
+        "checks": [
+          "nothing_created"
+        ],
+        "output": [
+          "Create the key olympos-kek"
+        ]
+      }
+    },
+    {
+      "name": "existing-vault-no-purge",
+      "state": {
+        "resource_groups": {
+          "rg-vms": {
+            "location": "westeurope"
+          },
+          "rg-olympos": {
+            "location": "westeurope"
+          }
+        },
+        "vaults": {
+          "kv-olympos-test": {
+            "name": "kv-olympos-test",
+            "resourceGroup": "rg-olympos",
+            "location": "westeurope",
+            "enableRbacAuthorization": true,
+            "enableSoftDelete": true,
+            "enablePurgeProtection": false,
+            "keys": {},
+            "secrets": {},
+            "deleted_keys": {},
+            "deleted_secrets": {}
+          }
+        }
+      },
+      "expect": {
+        "ok": false,
+        "no_writes": true,
+        "output": [
+          "purge protection is off on kv-olympos-test",
+          "az keyvault update --name kv-olympos-test --enable-purge-protection true"
+        ]
+      }
+    },
+    {
+      "name": "existing-vault-no-rbac",
+      "state": {
+        "resource_groups": {
+          "rg-vms": {
+            "location": "westeurope"
+          },
+          "rg-olympos": {
+            "location": "westeurope"
+          }
+        },
+        "vaults": {
+          "kv-olympos-test": {
+            "name": "kv-olympos-test",
+            "resourceGroup": "rg-olympos",
+            "location": "westeurope",
+            "enableRbacAuthorization": false,
+            "enableSoftDelete": true,
+            "enablePurgeProtection": true,
+            "keys": {},
+            "secrets": {},
+            "deleted_keys": {},
+            "deleted_secrets": {}
+          }
+        }
+      },
+      "expect": {
+        "ok": false,
+        "no_writes": true,
+        "output": [
+          "RBAC authorization is off on kv-olympos-test"
+        ],
+        "output_not": [
+          "purge protection is off"
+        ]
+      }
+    },
+    {
+      "name": "deleted-vault",
+      "state": {
+        "deleted_vaults": {
+          "kv-olympos-test": {
+            "location": "westeurope",
+            "resourceGroup": "rg-olympos"
+          }
+        }
+      },
+      "expect": {
+        "ok": false,
+        "no_writes": true,
+        "output": [
+          "az keyvault recover --name kv-olympos-test --subscription 11111111-1111-4111-8111-111111111111"
+        ]
+      }
+    },
+    {
+      "name": "kek-missing-with-data",
+      "vars": {
+        "olympos_db_has_data": true
+      },
+      "state": {
+        "resource_groups": {
+          "rg-vms": {
+            "location": "westeurope"
+          },
+          "rg-olympos": {
+            "location": "westeurope"
+          }
+        },
+        "vaults": {
+          "kv-olympos-test": {
+            "name": "kv-olympos-test",
+            "resourceGroup": "rg-olympos",
+            "location": "westeurope",
+            "enableRbacAuthorization": true,
+            "enableSoftDelete": true,
+            "enablePurgeProtection": true,
+            "keys": {},
+            "secrets": {
+              "olympos-hmac": {
+                "value": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "versions": [
+                  "v1"
+                ]
+              },
+              "olympos-oidc-client-secret": {
+                "value": "existing-client-secret-value",
+                "versions": [
+                  "v1"
+                ]
+              }
+            },
+            "deleted_keys": {},
+            "deleted_secrets": {}
+          }
+        }
+      },
+      "expect": {
+        "ok": false,
+        "output": [
+          "olympos-kek is missing from kv-olympos-test"
+        ],
+        "log_not": [
+          "keyvault key create",
+          "keyvault secret set"
+        ],
+        "checks": [
+          "secrets_untouched"
+        ]
+      }
+    },
+    {
+      "name": "hmac-soft-deleted",
+      "state": {
+        "resource_groups": {
+          "rg-vms": {
+            "location": "westeurope"
+          },
+          "rg-olympos": {
+            "location": "westeurope"
+          }
+        },
+        "vaults": {
+          "kv-olympos-test": {
+            "name": "kv-olympos-test",
+            "resourceGroup": "rg-olympos",
+            "location": "westeurope",
+            "enableRbacAuthorization": true,
+            "enableSoftDelete": true,
+            "enablePurgeProtection": true,
+            "keys": {},
+            "secrets": {},
+            "deleted_keys": {},
+            "deleted_secrets": {
+              "olympos-hmac": {}
+            }
+          }
+        }
+      },
+      "expect": {
+        "ok": false,
+        "output": [
+          "az keyvault secret recover --vault-name kv-olympos-test --name olympos-hmac --subscription 11111111-1111-4111-8111-111111111111"
+        ],
+        "log_not": [
+          "keyvault secret set",
+          "keyvault key create"
+        ]
+      }
+    },
+    {
+      "name": "kek-soft-deleted",
+      "state": {
+        "resource_groups": {
+          "rg-vms": {
+            "location": "westeurope"
+          },
+          "rg-olympos": {
+            "location": "westeurope"
+          }
+        },
+        "vaults": {
+          "kv-olympos-test": {
+            "name": "kv-olympos-test",
+            "resourceGroup": "rg-olympos",
+            "location": "westeurope",
+            "enableRbacAuthorization": true,
+            "enableSoftDelete": true,
+            "enablePurgeProtection": true,
+            "keys": {},
+            "secrets": {},
+            "deleted_keys": {
+              "olympos-kek": {}
+            },
+            "deleted_secrets": {}
+          }
+        }
+      },
+      "expect": {
+        "ok": false,
+        "output": [
+          "az keyvault key recover --vault-name kv-olympos-test --name olympos-kek --subscription 11111111-1111-4111-8111-111111111111"
+        ],
+        "log_not": [
+          "keyvault secret set",
+          "keyvault key create"
+        ]
+      }
+    },
+    {
+      "name": "two-apps-same-name",
+      "state": {
+        "apps": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "appId": "c1000000-0000-4000-8000-000000000001",
+            "displayName": "olympos",
+            "web": {
+              "redirectUris": [],
+              "implicitGrantSettings": {
+                "enableIdTokenIssuance": false
+              }
+            },
+            "requiredResourceAccess": [],
+            "passwordCredentials": [],
+            "keyCredentials": []
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "appId": "c1000000-0000-4000-8000-000000000002",
+            "displayName": "olympos",
+            "web": {
+              "redirectUris": [],
+              "implicitGrantSettings": {
+                "enableIdTokenIssuance": false
+              }
+            },
+            "requiredResourceAccess": [],
+            "passwordCredentials": [],
+            "keyCredentials": []
+          }
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "no_writes": true,
+        "output": [
+          "azure_app_client_id",
+          "c1000000-0000-4000-8000-000000000001",
+          "c1000000-0000-4000-8000-000000000002"
+        ]
+      }
+    },
+    {
+      "name": "adopted-app",
+      "vars": {
+        "azure_app_client_id": "c1000000-0000-4000-8000-000000000002"
+      },
+      "state": {
+        "apps": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "appId": "c1000000-0000-4000-8000-000000000001",
+            "displayName": "olympos",
+            "web": {
+              "redirectUris": [],
+              "implicitGrantSettings": {
+                "enableIdTokenIssuance": false
+              }
+            },
+            "requiredResourceAccess": [],
+            "passwordCredentials": [],
+            "keyCredentials": []
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "appId": "c1000000-0000-4000-8000-000000000002",
+            "displayName": "olympos",
+            "signInAudience": "AzureADMultipleOrgs",
+            "web": {
+              "redirectUris": [
+                "https://old.example.com/cb"
+              ],
+              "implicitGrantSettings": {
+                "enableIdTokenIssuance": false,
+                "enableAccessTokenIssuance": false
+              }
+            },
+            "requiredResourceAccess": [
+              {
+                "resourceAppId": "00000003-0000-0000-c000-000000000000",
+                "resourceAccess": [
+                  {
+                    "id": "e0000000-0000-4000-8000-0000000000b4",
+                    "type": "Scope"
+                  },
+                  {
+                    "id": "e0000000-0000-4000-8000-0000000000b1",
+                    "type": "Scope"
+                  }
+                ]
+              }
+            ],
+            "passwordCredentials": [
+              {
+                "keyId": "k0000000-0000-4000-8000-000000000001",
+                "displayName": "someone-elses",
+                "secretText": "old-password-not-in-vault"
+              }
+            ],
+            "keyCredentials": []
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "log_not": [
+          "ad app create"
+        ],
+        "checks": [
+          "adopted_app"
+        ]
+      },
+      "then": [
+        {
+          "expect": {
+            "ok": true,
+            "no_writes": true,
+            "output": [
+              "changed=0"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "client-secret-exists",
+      "state": {
+        "resource_groups": {
+          "rg-vms": {
+            "location": "westeurope"
+          },
+          "rg-olympos": {
+            "location": "westeurope"
+          }
+        },
+        "vaults": {
+          "kv-olympos-test": {
+            "name": "kv-olympos-test",
+            "resourceGroup": "rg-olympos",
+            "location": "westeurope",
+            "enableRbacAuthorization": true,
+            "enableSoftDelete": true,
+            "enablePurgeProtection": true,
+            "keys": {
+              "olympos-kek": {
+                "kty": "RSA",
+                "size": 3072,
+                "ops": [
+                  "wrapKey",
+                  "unwrapKey"
+                ],
+                "versions": [
+                  "v1"
+                ]
+              }
+            },
+            "secrets": {
+              "olympos-hmac": {
+                "value": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "versions": [
+                  "v1"
+                ]
+              },
+              "olympos-oidc-client-secret": {
+                "value": "existing-client-secret-value",
+                "versions": [
+                  "v1"
+                ]
+              }
+            },
+            "deleted_keys": {},
+            "deleted_secrets": {}
+          }
+        }
+      },
+      "expect": {
+        "ok": true,
+        "log_not": [
+          "ad app credential reset",
+          "keyvault key create",
+          "keyvault secret set"
+        ],
+        "checks": [
+          "secrets_untouched",
+          "client_secret_reused"
+        ]
+      }
+    },
+    {
+      "name": "propagation",
+      "env": {
+        "FAKE_AZ_FAIL": "keyvault key create:2"
+      },
+      "expect": {
+        "ok": true,
+        "log_count": {
+          "keyvault key create": 3
+        },
+        "checks": [
+          "fresh_world"
+        ]
+      }
+    },
+    {
+      "name": "graph-no-rights",
+      "state": {
+        "deny": [
+          "appRoleAssignments",
+          "admin-consent"
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "output": [
+          "az rest --method post --url https://graph.microsoft.com/v1.0/servicePrincipals/",
+          "/appRoleAssignments --body",
+          "f0000000-0000-4000-8000-0000000000a2",
+          "az ad app permission admin-consent --id "
+        ],
+        "checks": [
+          "no_graph_role"
+        ]
+      }
+    },
+    {
+      "name": "tenant-mismatch",
+      "vars": {
+        "azure_tenant_id": "33333333-3333-4333-8333-333333333333"
+      },
+      "expect": {
+        "ok": false,
+        "no_writes": true,
+        "output": [
+          "azure_tenant_id"
+        ]
+      }
+    },
+    {
+      "name": "default-tenant-differs",
+      "state": {
+        "default_subscription": "44444444-4444-4444-8444-444444444444",
+        "subscriptions": {
+          "11111111-1111-4111-8111-111111111111": {
+            "name": "olympos-test",
+            "tenantId": "22222222-2222-4222-8222-222222222222"
+          },
+          "44444444-4444-4444-8444-444444444444": {
+            "name": "other",
+            "tenantId": "55555555-5555-4555-8555-555555555555"
+          }
+        }
+      },
+      "expect": {
+        "ok": false,
+        "no_writes": true,
+        "output": [
+          "az ad and az rest use the tenant of your default subscription"
+        ]
+      }
+    },
+    {
+      "name": "non-azure",
+      "vars": {
+        "olympos_azure_vm": false,
+        "olympos_sp_cert_path": "@CERT_PEM@"
+      },
+      "expect": {
+        "ok": true,
+        "log_not": [
+          "vm identity",
+          "identity create",
+          "identity show"
+        ],
+        "log": [
+          "--append"
+        ],
+        "checks": [
+          "fresh_world",
+          "non_azure_sp"
+        ]
+      },
+      "then": [
+        {
+          "expect": {
+            "ok": true,
+            "no_writes": true,
+            "output": [
+              "changed=0"
+            ],
+            "checks": [
+              "non_azure_sp"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

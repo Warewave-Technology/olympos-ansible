@@ -1,0 +1,24 @@
+---
+# Runs only the azure role against the control node, without a VM, for tests/run_azure_cases.sh
+# (which puts the fake az first on PATH). The VM facts play 1 would set come in as extra vars, e.g.
+#   -e olympos_db_has_data=false
+# With azure_only_facts_file set, the facts the role produces are written there as JSON.
+- name: Azure role only
+  hosts: localhost
+  gather_facts: false
+  roles:
+    - role: azure
+  post_tasks:
+    - name: Write the facts the azure role produced
+      ansible.builtin.copy:
+        content: >-
+          {{ {'olympos_tenant_id': olympos_tenant_id | default(''),
+              'olympos_app_client_id': olympos_app_client_id | default(''),
+              'olympos_identity_client_id': olympos_identity_client_id | default(''),
+              'olympos_sp_client_id': olympos_sp_client_id | default(''),
+              'olympos_kv_name': olympos_kv_name | default(''),
+              'olympos_kv_uri': olympos_kv_uri | default('')} | to_nice_json }}
+        dest: "{{ azure_only_facts_file }}"
+        mode: "0600"
+      check_mode: false
+      when: azure_only_facts_file is defined
