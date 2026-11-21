@@ -45,7 +45,8 @@ The inventory has one group, `olympos`, with one VM. Run a part only with tags: 
 `site.yml` has three plays:
 
 1. Read-only facts from the VM: architecture, OS family, installed Olympos version, and whether an Olympos
-   database with data already exists.
+   database with data already exists. If PostgreSQL is installed but cannot be queried (for example the
+   service is stopped), the run stops instead of assuming there is no data: start PostgreSQL and run again.
 2. On the control node: download and verify the release (checksums and `cosign verify-blob`), then the Azure
    resources.
 3. On the VM: PostgreSQL, the package, `/etc/olympos/config.yaml`, TLS files, service.

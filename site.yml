@@ -6,11 +6,21 @@
   become: false
   tags: [always]
   tasks:
+    - name: Stop on an unsupported CPU architecture or OS family
+      ansible.builtin.assert:
+        that:
+          - ansible_architecture in ['x86_64', 'aarch64']
+          - ansible_os_family in ['Debian', 'RedHat']
+        fail_msg: >-
+          Unsupported VM: architecture {{ ansible_architecture }}, OS family {{ ansible_os_family }}.
+          Supported are x86_64 and aarch64 on the Debian family (Ubuntu 22.04/24.04, Debian 12)
+          and the RedHat family (Rocky/Alma 9).
+        quiet: true
+
     - name: Map the CPU architecture to the release asset architecture
       ansible.builtin.set_fact:
         olympos_vm_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_architecture] }}"
         olympos_vm_family: "{{ ansible_os_family | lower }}"
-      failed_when: ansible_architecture not in ['x86_64', 'aarch64'] or ansible_os_family not in ['Debian', 'RedHat']
 
     - name: Read the installed olympos-server version (Debian family)
       ansible.builtin.command: dpkg-query -W -f='${Version}' olympos-server
@@ -38,12 +48,55 @@
         olympos_installed_version: "{{ olympos_rpm_query.stdout | trim if olympos_rpm_query.rc == 0 else '' }}"
       when: olympos_vm_family == 'redhat'
 
-    - name: Find the PostgreSQL client (PGDG and distro packages both provide /usr/bin/psql)
-      ansible.builtin.stat:
-        path: /usr/bin/psql
-      register: olympos_psql_stat
+    # PostgreSQL server installed? The client alone (psql) is not the server. Plain commands, so no
+    # python3-apt / python rpm bindings are needed on the VM.
+    - name: List installed PostgreSQL server packages (Debian family)
+      ansible.builtin.command: dpkg-query -W -f '${db:Status-Status} ${Package}\n'
+      register: olympos_dpkg_list
+      changed_when: false
+      check_mode: false
+      when: olympos_vm_family == 'debian'
 
-    - name: Look for the Olympos migration table (needs PostgreSQL and database olympos)
+    - name: List installed PostgreSQL server packages (RedHat family)
+      ansible.builtin.command: rpm -qa --qf '%{NAME}\n'  # noqa: command-instead-of-module
+      register: olympos_rpm_list
+      changed_when: false
+      check_mode: false
+      when: olympos_vm_family == 'redhat'
+
+    - name: Record whether a PostgreSQL server is installed
+      ansible.builtin.set_fact:
+        olympos_pg_server_installed: >-
+          {{ (olympos_dpkg_list.stdout_lines | select('match', '^installed postgresql-[0-9]+$') | list | length > 0)
+          if olympos_vm_family == 'debian' else
+          (olympos_rpm_list.stdout_lines | select('match', '^postgresql([0-9]*-server)$') | list | length > 0) }}
+
+    # Fail closed: "no data" is only true when PostgreSQL is not installed, or psql ran and the database
+    # olympos or its table goose_db_version is absent. Any other psql failure (server stopped, no postgres
+    # user, psql missing) stops the play, so a new KEK/HMAC key is never created over unknown data.
+    - name: Ask PostgreSQL whether the database olympos exists
+      ansible.builtin.command: >-
+        psql -d postgres -Atc "select 1 from pg_database where datname = 'olympos'"
+      register: olympos_db_exists_query
+      become: true
+      become_user: postgres
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: olympos_pg_server_installed
+
+    - name: Stop when PostgreSQL could not be asked about the database
+      ansible.builtin.assert:
+        that: olympos_db_exists_query.rc | default(-1) == 0
+        fail_msg: >-
+          Could not tell whether Olympos data exists on {{ inventory_hostname }}: PostgreSQL is installed
+          but querying it failed ({{ (olympos_db_exists_query.stderr | default('') | trim) or olympos_db_exists_query.msg | default('')
+          or ('exit code ' ~ olympos_db_exists_query.rc | default('unknown')) }}). Start PostgreSQL (sudo systemctl start postgresql, or postgresql-16 on
+          RedHat-family VMs), check that the postgres user and psql exist, then run the playbook again.
+        quiet: true
+      when: olympos_pg_server_installed
+
+    - name: Look for the Olympos migration table in the database olympos
       ansible.builtin.command: >-
         psql -d olympos -Atc "select to_regclass('goose_db_version')"
       register: olympos_goose_query
@@ -52,13 +105,23 @@
       changed_when: false
       failed_when: false
       check_mode: false
-      when: olympos_psql_stat.stat.exists
+      when: olympos_pg_server_installed and olympos_db_exists_query.stdout | trim == '1'
+
+    - name: Stop when PostgreSQL could not be asked about the migration table
+      ansible.builtin.assert:
+        that: olympos_goose_query.rc | default(-1) == 0
+        fail_msg: >-
+          Could not tell whether Olympos data exists on {{ inventory_hostname }}: the database olympos exists
+          but querying it failed ({{ (olympos_goose_query.stderr | default('') | trim) or olympos_goose_query.msg | default('')
+          or ('exit code ' ~ olympos_goose_query.rc | default('unknown')) }}). Start PostgreSQL (sudo systemctl start postgresql, or postgresql-16 on
+          RedHat-family VMs), then run the playbook again.
+        quiet: true
+      when: olympos_goose_query is not skipped
 
     - name: Record whether an Olympos database with data exists
       ansible.builtin.set_fact:
         olympos_db_has_data: >-
           {{ olympos_goose_query is not skipped
-          and olympos_goose_query.rc == 0
           and olympos_goose_query.stdout | trim == 'goose_db_version' }}
 
 # Play 2: runs per VM host but its tasks execute on the control node
