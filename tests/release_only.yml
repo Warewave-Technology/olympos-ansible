@@ -1,0 +1,15 @@
+---
+# Runs only the release role against the control node, without a VM:
+#   ansible-playbook tests/release_only.yml -e olympos_version=v0.1.0 -e olympos_vm_arch=arm64 -e olympos_vm_family=debian
+# Optional: -e olympos_cosign_bin=/path/to/cosign
+- name: Release role only
+  hosts: localhost
+  gather_facts: false
+  vars:
+    olympos_cache_dir: "{{ playbook_dir }}/../.cache"
+  roles:
+    - role: release
+  post_tasks:
+    - name: Show the verified package
+      ansible.builtin.debug:
+        msg: "{{ olympos_package_name }} verified at {{ olympos_package_path }}"

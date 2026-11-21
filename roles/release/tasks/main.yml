@@ -1,3 +1,140 @@
 ---
-- name: Placeholder until the release role is implemented
-  ansible.builtin.meta: noop
+# Download one release package and prove it is the genuine release (SHA-256 and cosign) before anything
+# else happens. Everything runs on the control node (delegate_to: localhost) so that the resulting facts
+# land on the VM host for the plays that follow. The files live in <olympos_cache_dir>/<tag>/ and a
+# package that is already cached is not downloaded again.
+- name: Download and verify the release package on the control node
+  delegate_to: localhost
+  become: false
+  block:
+    - name: Stop when olympos_version is not a release tag
+      ansible.builtin.assert:
+        that:
+          - olympos_version is defined
+          - olympos_version is string
+          - olympos_version is match('^v[0-9]')
+        fail_msg: >-
+          olympos_version must be a release tag such as v0.1.0 (set it in the inventory or with
+          -e olympos_version=v0.1.0).
+        quiet: true
+
+    - name: Stop when the VM architecture or OS family is unknown
+      ansible.builtin.assert:
+        that:
+          - olympos_vm_arch is defined
+          - olympos_vm_family is defined
+        fail_msg: >-
+          olympos_vm_arch and olympos_vm_family are set by the first play of site.yml; run the whole
+          playbook instead of the release role alone.
+        quiet: true
+
+    - name: Work out the package name and the cache directory
+      ansible.builtin.set_fact:
+        olympos_package_name: "{{ olympos_version | olympos_package_name(olympos_vm_family, olympos_vm_arch) }}"
+        olympos_release_dir: "{{ (olympos_cache_dir ~ '/' ~ olympos_version) | realpath }}"
+        olympos_release_url: "{{ olympos_release_base_url }}/{{ olympos_version }}"
+        olympos_sums_name: "SHA256SUMS-{{ olympos_vm_arch }}"
+
+    - name: Check that cosign can be run
+      ansible.builtin.command: "{{ olympos_cosign_bin }} version"
+      register: olympos_cosign_check
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Stop when cosign is missing
+      ansible.builtin.assert:
+        that: olympos_cosign_check.rc == 0
+        fail_msg: >-
+          Cannot run cosign ({{ olympos_cosign_bin }}): install cosign: brew install cosign
+          (or set olympos_cosign_bin to its path).
+        quiet: true
+
+    - name: Create the cache directory for this version
+      ansible.builtin.file:
+        path: "{{ olympos_release_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Download the package, its signature bundle and the checksum list
+      ansible.builtin.get_url:
+        url: "{{ olympos_release_url }}/{{ item }}"
+        dest: "{{ olympos_release_dir }}/{{ item }}"
+        mode: "0644"
+        timeout: "{{ olympos_download_timeout }}"
+      loop:
+        - "{{ olympos_sums_name }}"
+        - "{{ olympos_package_name }}.sigstore.json"
+        - "{{ olympos_package_name }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Read the checksum list
+      ansible.builtin.slurp:
+        src: "{{ olympos_release_dir }}/{{ olympos_sums_name }}"
+      register: olympos_sums_file
+
+    # Exactly the line whose file name is the package name: "<64 hex>  <name>" (or "<hex> *<name>").
+    - name: Pick the checksum line of the package
+      ansible.builtin.set_fact:
+        olympos_sums_lines: >-
+          {{ (olympos_sums_file.content | b64decode).splitlines()
+          | map('trim')
+          | select('match', '^[0-9a-fA-F]{64} [ *]' ~ (olympos_package_name | regex_escape) ~ '$')
+          | list }}
+
+    - name: Stop when the package is not in the checksum list
+      ansible.builtin.assert:
+        that: olympos_sums_lines | length == 1
+        fail_msg: >-
+          {{ olympos_package_name }} is not listed in {{ olympos_sums_name }}
+          ({{ olympos_sums_lines | length }} matching lines; the release may be incomplete).
+        quiet: true
+
+    - name: Compute the SHA-256 of the cached package
+      ansible.builtin.stat:
+        path: "{{ olympos_release_dir }}/{{ olympos_package_name }}"
+        checksum_algorithm: sha256
+        get_checksum: true
+      register: olympos_package_stat
+
+    - name: Remove the cached package when its checksum does not match
+      ansible.builtin.file:
+        path: "{{ olympos_release_dir }}/{{ olympos_package_name }}"
+        state: absent
+      when: olympos_package_stat.stat.checksum != olympos_sums_lines[0][:64] | lower
+
+    - name: Stop when the checksum does not match
+      ansible.builtin.fail:
+        msg: >-
+          Checksum mismatch for {{ olympos_package_name }}: expected {{ olympos_sums_lines[0][:64] | lower }},
+          got {{ olympos_package_stat.stat.checksum }}. The cached file was removed; run the playbook
+          again to download it again.
+      when: olympos_package_stat.stat.checksum != olympos_sums_lines[0][:64] | lower
+
+    - name: Verify the package signature with cosign
+      ansible.builtin.command:
+        argv:
+          - "{{ olympos_cosign_bin }}"
+          - verify-blob
+          - "{{ olympos_release_dir }}/{{ olympos_package_name }}"
+          - --bundle
+          - "{{ olympos_release_dir }}/{{ olympos_package_name }}.sigstore.json"
+          - --certificate-identity-regexp
+          - "{{ olympos_cosign_identity_regexp }}"
+          - --certificate-oidc-issuer
+          - "{{ olympos_cosign_oidc_issuer }}"
+      register: olympos_cosign_verify
+      changed_when: false
+      check_mode: false
+
+    - name: Stop unless cosign reported Verified OK
+      ansible.builtin.assert:
+        that: "'Verified OK' in (olympos_cosign_verify.stdout ~ olympos_cosign_verify.stderr)"
+        fail_msg: >-
+          cosign did not report Verified OK for {{ olympos_package_name }}; do not install this file.
+        success_msg: "cosign: Verified OK for {{ olympos_package_name }}"
+
+    - name: Record the verified package
+      ansible.builtin.set_fact:
+        olympos_package_path: "{{ olympos_release_dir }}/{{ olympos_package_name }}"

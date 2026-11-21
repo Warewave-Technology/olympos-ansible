@@ -1,3 +1,16 @@
 ---
 # Per-version download and verification cache on the control node.
 olympos_cache_dir: "{{ playbook_dir }}/.cache"
+
+# Where the release tarball is published; the repository is public, no authentication.
+olympos_release_base_url: https://github.com/Warewave-Technology/olympos/releases/download
+
+# cosign binary used for `cosign verify-blob` (a path works too).
+olympos_cosign_bin: cosign
+
+# The release workflow identity and its OIDC issuer: the only signer a package may come from.
+olympos_cosign_identity_regexp: ^https://github.com/Warewave-Technology/olympos/.github/workflows/release.yml@refs/tags/v
+olympos_cosign_oidc_issuer: https://token.actions.githubusercontent.com
+
+# Seconds per network read while downloading (packages are about 200 MB; be generous on slow links).
+olympos_download_timeout: 600
