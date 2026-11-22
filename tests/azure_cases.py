@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Runs the azure role against the fake az for every case in tests/azure_cases.json.
+"""Runs the azure role against the fake az for every case in tests/azure_cases.json, or the recover roles for
+every case in tests/recover_cases.json (--cases).
 
 Started by tests/run_azure_cases.sh (which puts tests/fake_az first on PATH). Python 3 standard library
-only. Usage: tests/run_azure_cases.sh [case-name ...]
+only. Usage: tests/run_azure_cases.sh [--cases tests/recover_cases.json] [--keep] [case-name ...]
 """
 
 import copy
@@ -15,6 +16,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's directory out
+import self_copy  # noqa: E402  (tests/self_copy.py)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -79,9 +83,12 @@ def static_no_log_check():
     """Every task that sees the client secret, the HMAC value or the SP PEM has no_log: true."""
     problems = []
     seen = 0
-    tasks_dir = os.path.join(ROOT, "roles", "azure", "tasks")
-    for fn in sorted(os.listdir(tasks_dir)):
-        text = open(os.path.join(tasks_dir, fn)).read()
+    files = [os.path.join(ROOT, "roles", role, "tasks", fn)
+             for role in ("azure", "recover_azure")
+             for fn in sorted(os.listdir(os.path.join(ROOT, "roles", role, "tasks")))]
+    for path in files:
+        fn = os.path.relpath(path, os.path.join(ROOT, "roles"))
+        text = open(path).read()
         # Split into task blocks at every "- name:" line (blocks nest, so a block's own header is a task too;
         # the marker must then be inside that header's text, which only happens for leaf tasks here).
         parts = re.split(r"(?m)^(?=\s*- name:)", text)
@@ -94,7 +101,7 @@ def static_no_log_check():
                         problems.append("{}: task '{}' {} but has no 'no_log: true'".format(
                             fn, name.group(1) if name else "?", why))
     if seen < 3:
-        problems.append("expected at least 3 secret-handling tasks in roles/azure/tasks, found {}".format(seen))
+        problems.append("expected at least 3 secret-handling tasks in roles/*/tasks, found {}".format(seen))
     return problems
 
 
@@ -300,7 +307,26 @@ def check_client_secret_reused(state, v, facts, ctx):
     assert_(facts.get("olympos_app_client_id") == app["appId"], "olympos_app_client_id wrong")
 
 
+def check_dump_matches_choice(state, v, facts, ctx):
+    run_id = facts.get("olympos_restore_run_id")
+    assert_(run_id in ctx.get("dump_sha", {}), "no copy was chosen (olympos_restore_run_id {!r})".format(run_id))
+    assert_(facts.get("olympos_restore_dump_sha256") == ctx["dump_sha"][run_id],
+            "the dump on the control node is not the database dump of run {}".format(run_id))
+
+
+def check_world_unchanged(state, v, facts, ctx):
+    """recover.yml changes nothing in Azure except the VM's identities."""
+    before = copy.deepcopy(ctx["setup_state"])
+    after = copy.deepcopy(state)
+    for st in (before, after):
+        st.pop("vms", None)
+        st.pop("_fail_counts", None)
+    assert_(before == after, "the Azure state changed beyond the VM's identities")
+
+
 CHECKS = {
+    "dump_matches_choice": check_dump_matches_choice,
+    "world_unchanged": check_world_unchanged,
     "client_secret_reused": check_client_secret_reused,
     "fresh_world": check_fresh_world,
     "no_graph_role": check_no_graph_role,
@@ -387,7 +413,7 @@ def substitute(obj, repl):
     return obj
 
 
-def run_playbook(tmp, run_no, variables, env_extra, check_mode, state_path):
+def run_playbook(tmp, run_no, variables, env_extra, check_mode, state_path, playbook):
     log_path = os.path.join(tmp, "az-{}.log".format(run_no))
     facts_path = os.path.join(tmp, "facts-{}.json".format(run_no))
     vars_path = os.path.join(tmp, "vars-{}.json".format(run_no))
@@ -398,7 +424,7 @@ def run_playbook(tmp, run_no, variables, env_extra, check_mode, state_path):
                ANSIBLE_FORCE_COLOR="0", ANSIBLE_RETRY_FILES_ENABLED="0")
     env.pop("FAKE_AZ_FAIL", None)
     env.update(env_extra)
-    cmd = ["ansible-playbook", "tests/azure_only.yml", "-e", "@" + vars_path]
+    cmd = ["ansible-playbook", playbook, "-e", "@" + vars_path]
     if check_mode:
         cmd.append("--check")
     p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
@@ -426,6 +452,8 @@ def evaluate(expect, rc, output, log, facts, state, v, ctx):
     for s in expect.get("log_not", []):
         bad = [j for j in joined if s in j]
         check(not bad, "az call contains {!r}: {}".format(s, bad[:1]))
+    for k, want in expect.get("facts", {}).items():
+        check(facts.get(k) == want, "fact {} is {!r}, expected {!r}".format(k, facts.get(k), want))
     for s, n in expect.get("log_count", {}).items():
         c = sum(1 for j in joined if s in j)
         check(c == n, "{!r} called {} times, expected {}".format(s, c, n))
@@ -448,10 +476,61 @@ def evaluate(expect, rc, output, log, facts, state, v, ctx):
     return errs
 
 
-def run_case(case, base_vars, base_state, keep):
+SELF_DIR = "olympos/olympos/olympos-db/postgresql"
+
+
+def make_backups(tmp, copies, locations, state, ctx):
+    """Writes olympos-self copies (tests/self_copy.py, with a fake dump) into the fake storage accounts and
+    directories named by locations. A copy listed in "tamper" for a location gets different bytes there, so
+    its SHA-256 no longer matches its manifest."""
+    ctx.setdefault("dump_sha", {})
+    group = {"name": "olympos-group", "members": sorted(locations)}
+    for c in copies:
+        run_id, finished = c["run_id"], c["finished_at"]
+        content = "PGDMP fake dump of run {}\n".format(run_id).encode()
+        ctx["dump_sha"][run_id] = hashlib.sha256(content).hexdigest()
+        day = finished[:10].replace("-", "/")
+        for loc_name in c["where"]:
+            loc = locations[loc_name]
+            prefix = loc.get("prefix", "").strip("/")
+            blob_path = "/".join(([prefix] if prefix else []) + [SELF_DIR, day, run_id + ".zip"])
+            out = os.path.join(tmp, "copies", loc_name) if "account" in loc else os.path.join(tmp, loc["dir"], day)
+            zpath, mpath, _ = self_copy.write_copy(content, run_id, finished, blob_path, out, loc_name, group,
+                                                   c.get("database", "olympos"),
+                                                   target=c.get("target", "olympos-self"))
+            if loc_name in c.get("tamper", []):
+                with open(zpath, "ab") as f:
+                    f.write(b"tampered")
+            if "account" in loc:
+                cont = state.setdefault("storage_accounts", {}).setdefault(loc["account"], {}) \
+                    .setdefault("containers", {}).setdefault(loc["container"], {})
+                cont[blob_path] = {"file": zpath}
+                cont[blob_path[:-4] + ".manifest.json"] = {"file": mpath}
+
+
+def edit_state(state, edits):
+    """Edits of the fake az state: ["delete", key, ...], ["set", key, ..., value] and
+    ["drop_where", key, ..., {field: value}] (removes the items of that list whose fields all match)."""
+    for op in edits:
+        kind = op[0]
+        keys, arg = (op[1:], None) if kind == "delete" else (op[1:-1], op[-1])
+        node = state
+        for k in keys[:-1]:
+            node = node[k]
+        if kind == "delete":
+            del node[keys[-1]]
+        elif kind == "set":
+            node[keys[-1]] = arg
+        elif kind == "drop_where":
+            node[keys[-1]] = [x for x in node[keys[-1]] if any(x.get(f) != v for f, v in arg.items())]
+        else:
+            raise ValueError("unknown state edit {!r}".format(kind))
+
+
+def run_case(case, base_vars, base_state, keep, doc):
     tmp = tempfile.mkdtemp(prefix="olympos-azure-{}-".format(case["name"]))
     ctx = {}
-    repl = {}
+    repl = {"@TMP@": tmp}
     if "@CERT_PEM@" in json.dumps(case):
         pem, thumb, key_chunks = make_cert(tmp)
         repl["@CERT_PEM@"] = pem
@@ -459,22 +538,34 @@ def run_case(case, base_vars, base_state, keep):
         ctx["extra_secrets"] = key_chunks  # pieces of the private key must never show up anywhere
     state = copy.deepcopy(base_state)
     state.update(copy.deepcopy(case.get("state", {})))
-    variables = dict(base_vars)
+    make_backups(tmp, case.get("backups", doc.get("base_backups", [])), doc.get("locations", {}), state, ctx)
+    variables = substitute(dict(base_vars), repl)
     variables.update(substitute(case.get("vars", {}), repl))
     state_path = os.path.join(tmp, "state.json")
     with open(state_path, "w") as f:
         json.dump(state, f, indent=2)
     ctx["initial_state"] = copy.deepcopy(state)
     runs = [{"check_mode": case.get("check_mode", False), "env": case.get("env", {}), "vars": {},
-             "expect": case["expect"]}] + case.get("then", [])
+             "state_edit": case.get("state_edit", []), "expect": case["expect"]}] + case.get("then", [])
     failures = []
+    # Setup runs get the case's vars too (a non-Azure world for a non-Azure case), overridden by setup_vars.
+    setup_vars = substitute(case.get("setup_vars", {}), repl)
+    runs = [dict(r, vars=dict(substitute(r.get("vars", {}), repl), **setup_vars)) for r in doc.get("setup", [])] + runs
     for i, run in enumerate(runs):
         v = dict(variables, **run.get("vars", {}))
+        if run.get("state_edit"):
+            state = json.load(open(state_path))
+            edit_state(state, run["state_edit"])
+            with open(state_path, "w") as f:
+                json.dump(state, f, indent=2)
+        playbook = run.get("playbook", doc.get("playbook", "tests/azure_only.yml"))
         rc, output, log, facts = run_playbook(tmp, i, v, run.get("env", {}), run.get("check_mode", False),
-                                              state_path)
+                                              state_path, playbook)
         with open(os.path.join(tmp, "output-{}.txt".format(i)), "w") as f:
             f.write(output)
         state = json.load(open(state_path))
+        if i < len(doc.get("setup", [])):
+            ctx["setup_state"] = copy.deepcopy(state)
         errs = evaluate(run["expect"], rc, output, log, facts, state, v, ctx)
         label = "run {}{}".format(i + 1, " (--check)" if run.get("check_mode") else "")
         for e in errs:
@@ -490,12 +581,17 @@ def run_case(case, base_vars, base_state, keep):
 
 def main(argv):
     keep = "--keep" in argv
+    cases_file = os.path.join(HERE, "azure_cases.json")
+    if "--cases" in argv:
+        i = argv.index("--cases")
+        cases_file = os.path.abspath(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
     names = [a for a in argv if not a.startswith("--")]
     resolved = shutil.which("az")
     if resolved is None or os.path.realpath(resolved) != os.path.realpath(FAKE_AZ):
         print("refusing to run: az resolves to {}, not {}".format(resolved, FAKE_AZ))
         return 2
-    cases_doc = json.load(open(os.path.join(HERE, "azure_cases.json")))
+    cases_doc = json.load(open(cases_file))
     cases = cases_doc["cases"]
     if names:
         unknown = set(names) - {c["name"] for c in cases}
@@ -510,7 +606,7 @@ def main(argv):
         print("    " + p)
     results.append(not problems)
     for case in cases:
-        failures, tmp = run_case(case, cases_doc["base_vars"], cases_doc["base_state"], keep)
+        failures, tmp = run_case(case, cases_doc["base_vars"], cases_doc["base_state"], keep, cases_doc)
         print("{} {}".format("FAIL" if failures else "PASS", case["name"]))
         for f in failures:
             print("    " + f.replace("\n", "\n    "))

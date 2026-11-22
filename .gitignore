@@ -2,3 +2,4 @@
 .cache/
 inventory/*.yml
 !inventory/example.yml
+__pycache__/

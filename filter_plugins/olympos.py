@@ -1,5 +1,8 @@
-"""Filters that turn a release tag into the asset names the Olympos release workflow publishes."""
+"""Filters that turn a release tag into the asset names the Olympos release workflow publishes, and that pick
+the olympos-self backup recover.yml restores."""
 from __future__ import annotations
+
+import re
 
 _DEB_ARCH = {"amd64": "amd64", "arm64": "arm64"}
 _RPM_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
@@ -24,9 +27,70 @@ def olympos_package_name(tag, family, arch):
     raise ValueError(f"unsupported OS family {family!r}, expected debian or redhat")
 
 
+# The manifest of an olympos-self copy (internal/backup/manifest.go and self.go in the Olympos repository).
+SELF_MANIFEST_FORMAT = "olympos.backup.manifest/v1"
+SELF_TARGET_ID = "olympos-self"
+
+
+def olympos_pg_major(version):
+    """Major version from a PostgreSQL version string: "pg_dump (PostgreSQL) 17.4" -> 17,
+    "16.4 (Ubuntu 16.4-1.pgdg24.04+1)" -> 16; 0 when there is none."""
+    m = re.search(r"(?<![0-9.])([0-9]+)(?:\.[0-9]+)*", version or "")
+    return int(m.group(1)) if m else 0
+
+
+def _time_key(stamp):
+    """RFC 3339 UTC time as Go writes it (fraction of 0 to 9 digits, "Z") -> a key that sorts by time."""
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z", stamp or "")
+    if not m:
+        return None
+    return m.group(1) + (m.group(2) or "").ljust(9, "0")
+
+
+def olympos_self_copy_problem(manifest):
+    """Why a manifest is not a restorable olympos-self copy ("" when it is one)."""
+    if not isinstance(manifest, dict):
+        return "not a JSON object"
+    if manifest.get("format") != SELF_MANIFEST_FORMAT:
+        return f"format is {manifest.get('format')!r}, not {SELF_MANIFEST_FORMAT}"
+    if (manifest.get("target") or {}).get("id") != SELF_TARGET_ID:
+        return f"target.id is {(manifest.get('target') or {}).get('id')!r}, not {SELF_TARGET_ID}"
+    if manifest.get("engine") != "postgresql":
+        return f"engine is {manifest.get('engine')!r}, not postgresql"
+    if manifest.get("test"):
+        return "a test run (schema only)"
+    blob = manifest.get("blob") or {}
+    if not re.fullmatch(r"[0-9a-f]{64}", str(blob.get("sha256", ""))):
+        return "blob.sha256 is missing"
+    if not blob.get("path") or blob.get("ext") != "zip":
+        return "blob.path is missing or the blob is not a zip"
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", str((manifest.get("details") or {}).get("database", ""))):
+        return "details.database is missing"
+    if _time_key(manifest.get("finished_at")) is None:
+        return f"finished_at {manifest.get('finished_at')!r} is not an RFC 3339 UTC time"
+    return ""
+
+
+def olympos_pick_backup(candidates, run_id=""):
+    """The copy recover.yml restores: among the restorable olympos-self copies (optionally only those of
+    run_id), the one that finished last; on a tie, the one whose source comes first in the inventory.
+    Each candidate is a dict with at least "manifest" and "source_index". Returns {} when none is left."""
+    usable = [c for c in candidates or [] if not olympos_self_copy_problem(c.get("manifest"))]
+    if run_id:
+        usable = [c for c in usable if str(c["manifest"].get("run_id", "")).lower() == run_id.lower()]
+    if not usable:
+        return {}
+    usable.sort(key=lambda c: int(c["source_index"]))
+    usable.sort(key=lambda c: _time_key(c["manifest"]["finished_at"]), reverse=True)
+    return usable[0]
+
+
 class FilterModule:
     def filters(self):
         return {
             "olympos_asset_version": olympos_asset_version,
             "olympos_package_name": olympos_package_name,
+            "olympos_pg_major": olympos_pg_major,
+            "olympos_self_copy_problem": olympos_self_copy_problem,
+            "olympos_pick_backup": olympos_pick_backup,
         }

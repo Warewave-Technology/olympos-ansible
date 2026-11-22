@@ -47,3 +47,15 @@ all:
           # olympos_kv_references: []       # extra Key Vault references passed through to the config
           # olympos_extra_config: {}        # dict deep-merged into the `olympos:` section of config.yaml
           # olympos_skip_check_config: false  # skip `olympos-server check-config -db` after install
+
+          # --- Recover (recover.yml only, README › Recover a lost server) ---
+          # olympos_database: local         # local: PostgreSQL on the VM (default); external: e.g. Azure Database for PostgreSQL
+          # olympos_database_dsn_ref: kv://kv-olympos/olympos-db-dsn  # external only: existing Key Vault secret with the DSN
+          # olympos_recover_sources:        # local only: where the olympos-self job wrote its dumps; list every group member
+          #   - type: azure_blob            # read with your own az session (needs Storage Blob Data Reader)
+          #     account: stolymposbackup    # storage account of the destination
+          #     container: olympos-backups  # its container
+          #     prefix: ""                  # its prefix ("" when it has none)
+          #   - type: dir                   # a directory on this machine with <run_id>.zip + <run_id>.manifest.json
+          #     path: ~/olympos-restore     # (for example copied from an S3 bucket or an NFS export)
+          # olympos_recover_run_id: ""      # restore this run (UUID) instead of the newest copy

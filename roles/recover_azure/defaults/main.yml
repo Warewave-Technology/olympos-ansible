@@ -1,0 +1,10 @@
+---
+# true: the server runs on an Azure VM and uses the user-assigned managed identity; false: the service principal.
+olympos_azure_vm: true
+# Resource group of the Azure VM; defaults to the group of the other resources.
+azure_vm_resource_group: "{{ azure_resource_group }}"
+# Client ID (appId) of the Entra sign-in app; when set it wins over azure_app_name.
+azure_app_client_id: ""
+# local (PostgreSQL on the VM) or external (olympos_database_dsn_ref names the Key Vault secret with the DSN).
+olympos_database: local
+olympos_database_dsn_ref: ""

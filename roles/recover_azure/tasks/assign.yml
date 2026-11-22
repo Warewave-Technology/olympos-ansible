@@ -1,0 +1,17 @@
+---
+# The one write of recover.yml: on an Azure VM, the existing managed identity (identity.yml looked it up) is
+# assigned to the new VM when the VM does not have it yet; identities the VM has stay. recover.yml runs this
+# after every check, the backup's included (include_role tasks_from: assign.yml). A VM without any identity
+# prints nothing; ARM may spell "resourceGroups" differently, so ids are compared in lower case.
+- name: Assign the existing managed identity to the VM
+  ansible.builtin.command:
+    argv: [az, vm, identity, assign, --resource-group, "{{ azure_vm_resource_group }}", --name, "{{ azure_vm_name }}",
+           --identities, "{{ olympos_identity_id }}", --subscription, "{{ azure_subscription_id }}", --output, none]
+  delegate_to: localhost
+  become: false
+  changed_when: true
+  when: olympos_azure_vm | bool and olympos_identity_id | lower not in olympos_vm_identity_ids
+  vars:
+    olympos_vm_identity_ids: >-
+      {{ ((olympos_az_vm_identity.stdout | default('', true) | trim or '{}') | from_json).userAssignedIdentities
+         | default({}, true) | list | map('lower') | list }}

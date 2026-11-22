@@ -1,6 +1,8 @@
 ---
 # Olympos' own database: PostgreSQL 16 on this VM, as in docs/install-systemd.md section 2. The server
 # package comes from PGDG, which also provides the pg_dump 13-17 that backups of the targets need.
+# With an external database (olympos_database: external) only that client is installed: no server, no role,
+# no database on the VM.
 - name: Install PostgreSQL from PGDG (Debian family)
   when: olympos_vm_family == 'debian'
   block:
@@ -26,9 +28,9 @@
 
     - name: Install the PostgreSQL server and client
       ansible.builtin.apt:
-        name:
-          - "postgresql-{{ olympos_pg_server_major }}"
-          - "postgresql-client-{{ olympos_pg_client_major }}"
+        name: >-
+          {{ (['postgresql-' ~ olympos_pg_server_major] if olympos_database == 'local' else [])
+             + ['postgresql-client-' ~ olympos_pg_client_major] }}
         state: present
         update_cache: true
         cache_valid_time: 3600
@@ -52,64 +54,68 @@
 
     - name: Install the PostgreSQL server, contrib and client
       ansible.builtin.dnf:
-        name:
-          - "postgresql{{ olympos_pg_server_major }}-server"
-          - "postgresql{{ olympos_pg_server_major }}-contrib"
-          - "postgresql{{ olympos_pg_client_major }}"
+        name: >-
+          {{ (['postgresql' ~ olympos_pg_server_major ~ '-server', 'postgresql' ~ olympos_pg_server_major ~ '-contrib']
+              if olympos_database == 'local' else [])
+             + ['postgresql' ~ olympos_pg_client_major] }}
         state: present
 
     - name: Look for the initialised PostgreSQL data directory
       ansible.builtin.stat:
         path: "/var/lib/pgsql/{{ olympos_pg_server_major }}/data/PG_VERSION"
       register: olympos_pg_version_file
+      when: olympos_database == 'local'
 
     - name: Initialise the PostgreSQL data directory
       ansible.builtin.command: "/usr/pgsql-{{ olympos_pg_server_major }}/bin/postgresql-{{ olympos_pg_server_major }}-setup initdb"
       changed_when: true
-      when: not olympos_pg_version_file.stat.exists
+      when: olympos_database == 'local' and not olympos_pg_version_file.stat.exists
 
-- name: Enable and start PostgreSQL
-  ansible.builtin.systemd_service:
-    name: "{{ olympos_pg_service }}"
-    enabled: true
-    state: started
+- name: Local PostgreSQL service, role and database
+  when: olympos_database == 'local'
+  block:
+    - name: Enable and start PostgreSQL
+      ansible.builtin.systemd_service:
+        name: "{{ olympos_pg_service }}"
+        enabled: true
+        state: started
 
-# community.general.postgresql_* would need psycopg2 on the VM; psql and createuser/createdb do not.
-# Peer authentication over the Unix socket: the postgres OS user is the superuser.
-- name: Ask PostgreSQL whether the role olympos exists
-  ansible.builtin.command:
-    argv: [psql, -d, postgres, -Atc, "select 1 from pg_roles where rolname = 'olympos'"]
-    chdir: /
-  become: true
-  become_user: postgres
-  register: olympos_pg_role
-  changed_when: false
-  check_mode: false
+    # community.general.postgresql_* would need psycopg2 on the VM; psql and createuser/createdb do not.
+    # Peer authentication over the Unix socket: the postgres OS user is the superuser.
+    - name: Ask PostgreSQL whether the role olympos exists
+      ansible.builtin.command:
+        argv: [psql, -d, postgres, -Atc, "select 1 from pg_roles where rolname = 'olympos'"]
+        chdir: /
+      become: true
+      become_user: postgres
+      register: olympos_pg_role
+      changed_when: false
+      check_mode: false
 
-- name: Create the PostgreSQL role olympos
-  ansible.builtin.command:
-    argv: [createuser, olympos]
-    chdir: /
-  become: true
-  become_user: postgres
-  changed_when: true
-  when: olympos_pg_role.stdout | trim != '1'
+    - name: Create the PostgreSQL role olympos
+      ansible.builtin.command:
+        argv: [createuser, olympos]
+        chdir: /
+      become: true
+      become_user: postgres
+      changed_when: true
+      when: olympos_pg_role.stdout | trim != '1'
 
-- name: Ask PostgreSQL whether the database olympos exists
-  ansible.builtin.command:
-    argv: [psql, -d, postgres, -Atc, "select 1 from pg_database where datname = 'olympos'"]
-    chdir: /
-  become: true
-  become_user: postgres
-  register: olympos_pg_database
-  changed_when: false
-  check_mode: false
+    - name: Ask PostgreSQL whether the database olympos exists
+      ansible.builtin.command:
+        argv: [psql, -d, postgres, -Atc, "select 1 from pg_database where datname = 'olympos'"]
+        chdir: /
+      become: true
+      become_user: postgres
+      register: olympos_pg_database
+      changed_when: false
+      check_mode: false
 
-- name: Create the database olympos
-  ansible.builtin.command:
-    argv: [createdb, -O, olympos, olympos]
-    chdir: /
-  become: true
-  become_user: postgres
-  changed_when: true
-  when: olympos_pg_database.stdout | trim != '1'
+    - name: Create the database olympos
+      ansible.builtin.command:
+        argv: [createdb, -O, olympos, olympos]
+        chdir: /
+      become: true
+      become_user: postgres
+      changed_when: true
+      when: olympos_pg_database.stdout | trim != '1'

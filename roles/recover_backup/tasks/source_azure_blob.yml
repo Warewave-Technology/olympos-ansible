@@ -1,0 +1,63 @@
+---
+# One azure_blob source (olympos_source, index olympos_source_index): list its olympos-self manifests with the
+# owner's own az session (--auth-mode login), read the newest olympos_recover_scan of them (or the one of
+# olympos_recover_run_id) and add them to olympos_recover_candidates. A source that cannot be listed is
+# recorded in olympos_recover_unreachable; the other members of the group may still hold a copy.
+- name: Work out the blob directory of the source
+  ansible.builtin.set_fact:
+    olympos_source_label: "azure_blob {{ olympos_source.account }}/{{ olympos_source.container }}"
+    olympos_source_subscription: "{{ olympos_source.subscription | default(azure_subscription_id, true) }}"
+    olympos_source_dir: "{{ (olympos_source_prefix ~ '/' if olympos_source_prefix | length > 0 else '') ~ olympos_self_blob_dir }}"
+  vars:
+    olympos_source_prefix: "{{ olympos_source.prefix | default('', true) | regex_replace('^/+|/+$', '') }}"
+
+- name: List the olympos-self blobs of the source
+  ansible.builtin.command:
+    argv: [az, storage, blob, list, --auth-mode, login, --account-name, "{{ olympos_source.account }}",
+           --container-name, "{{ olympos_source.container }}", --prefix, "{{ olympos_source_dir }}",
+           --num-results, "*", --subscription, "{{ olympos_source_subscription }}", --output, json]
+  register: olympos_source_list
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Record the source as unreadable
+  ansible.builtin.set_fact:
+    olympos_recover_unreachable: >-
+      {{ olympos_recover_unreachable + [{'source': olympos_source_label,
+         'error': olympos_source_list.stderr | trim | regex_replace('\s+', ' ') | truncate(300)}] }}
+  when: olympos_source_list.rc != 0
+
+- name: Read the manifests of the source
+  when: olympos_source_list.rc == 0
+  block:
+    # Paths hold the date (YYYY/MM/DD), so the last names are the newest days.
+    - name: Pick the manifests to read
+      ansible.builtin.set_fact:
+        olympos_source_manifests: >-
+          {{ (olympos_source_list.stdout | from_json | map(attribute='name')
+              | select('search', ('/' ~ olympos_recover_run_id ~ '\.manifest\.json$') if olympos_recover_run_id | length > 0
+                                 else '\.manifest\.json$')
+              | sort)[-(olympos_recover_scan | int):] }}
+
+    - name: Download the manifests
+      ansible.builtin.command:
+        argv: [az, storage, blob, download, --auth-mode, login, --account-name, "{{ olympos_source.account }}",
+               --container-name, "{{ olympos_source.container }}", --name, "{{ item }}",
+               --file, "{{ olympos_recover_cache_dir }}/manifests/{{ olympos_source_index }}-{{ item | basename }}",
+               --subscription, "{{ olympos_source_subscription }}", --output, none]
+      loop: "{{ olympos_source_manifests }}"
+      register: olympos_source_downloads
+      changed_when: false  # scratch space on the control node
+      check_mode: false
+
+    - name: Add the manifests to the candidates
+      ansible.builtin.set_fact:
+        olympos_recover_candidates: >-
+          {{ olympos_recover_candidates + [{
+               'kind': 'azure_blob', 'source': olympos_source_label, 'source_index': olympos_source_index,
+               'account': olympos_source.account, 'container': olympos_source.container,
+               'subscription': olympos_source_subscription, 'name': item,
+               'manifest': lookup('ansible.builtin.file', olympos_recover_cache_dir ~ '/manifests/'
+                                  ~ olympos_source_index ~ '-' ~ item | basename) | from_json}] }}
+      loop: "{{ olympos_source_manifests }}"

@@ -16,3 +16,14 @@ olympos_pg_server_major: 16
 olympos_pg_client_major: 17
 # systemd unit of the PostgreSQL server per OS family.
 olympos_pg_service: "{{ 'postgresql' if olympos_vm_family == 'debian' else 'postgresql-' ~ olympos_pg_server_major }}"
+# pg_restore for recover.yml (tasks/restore.yml): the major version of the pg_dump that wrote the dump, at
+# least the server's (Olympos dumps a PostgreSQL 16 with pg_dump 16). A newer pg_restore than the server is
+# avoided: pg_restore 17 sends "SET transaction_timeout", which PostgreSQL 16 rejects.
+olympos_pg_restore_major: >-
+  {{ [olympos_restore_manifest.tool_version | default('') | olympos_pg_major, olympos_pg_server_major | int] | max }}
+olympos_pg_restore_bin: >-
+  {{ '/usr/lib/postgresql/' ~ olympos_pg_restore_major ~ '/bin/pg_restore' if olympos_vm_family == 'debian'
+     else '/usr/pgsql-' ~ olympos_pg_restore_major ~ '/bin/pg_restore' }}
+# Written after a restore; recover.yml does not restore again while it exists.
+olympos_restore_marker: /var/lib/olympos/recovered-from.json
+olympos_restore_vm_dump: "{{ olympos_state_dir }}/restore/{{ olympos_restore_manifest.run_id | default('dump') }}.dump"

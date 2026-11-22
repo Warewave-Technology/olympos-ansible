@@ -1,0 +1,9 @@
+---
+# Fixed names and ids, the same as in the azure role (roles/azure/vars/main.yml), which created the objects.
+olympos_kek_name: olympos-kek
+olympos_hmac_secret_name: olympos-hmac
+olympos_client_secret_name: olympos-oidc-client-secret
+
+# Built-in Azure role definitions the server identity holds (deploy/bicep/keyvault.bicep).
+olympos_role_crypto_user: 12338af0-0e69-4776-bea7-57ae8d297424       # Key Vault Crypto User, on the key
+olympos_role_secrets_officer: b86a8fe4-44ce-4948-aee5-eccb2c155cd7   # Key Vault Secrets Officer, on the vault

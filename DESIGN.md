@@ -74,7 +74,8 @@ server that answers `/readyz`. Running it again with a newer tag upgrades.
 - NSG / firewall rules, DNS records, creating the VM itself.
 - Agents in clusters.
 - Key Vault private endpoint.
-- External PostgreSQL (Azure Database for PostgreSQL). The template keeps `database.dsn` local.
+- External PostgreSQL (Azure Database for PostgreSQL) for `site.yml`: it installs with the local database only.
+  `recover.yml` (below) can rebuild a server whose database is external.
 - Olympos grants beyond `bootstrapAdmins` (other roles are granted in the UI).
 
 ## Anti-goals (failures even if everything "works")
@@ -107,6 +108,45 @@ server that answers `/readyz`. Running it again with a newer tag upgrades.
   `olympos-server-0.1.0-1.x86_64.rpm`. Arch from the VM's facts.
 - Release `publicURL` must be `https`; the UI is served by Olympos itself with the given certificate
   (no reverse proxy).
+
+## Recover (added later)
+
+The owner runs one server replica (Olympos issue #21, closed as not planned): state lives in PostgreSQL, and on
+a VM the answer to a lost server is a playbook that rebuilds it. `recover.yml`:
+
+- Input: the inventory of the lost server, with only `ansible_host` changed (and the VM name if the new Azure VM
+  has another). `olympos_database` picks the case: `local` (default) or `external` with
+  `olympos_database_dsn_ref` (`kv://<vault>/<secret>`, an existing secret; never read by the playbook).
+- Plays: `facts.yml` (play 1 of `site.yml`, moved into its own file and imported by both); a read-only check
+  play on the VM; the control-node play (release role, `recover_azure`, `recover_backup`, then the identity
+  assignment); the server role.
+- **Azure objects are adopted, never created, rotated or changed** (task brief): `recover_azure` only reads.
+  Missing vault, key, secret, app, identity or Key Vault role stops the run with the fixing command (the
+  `recover` command for a soft-deleted key or secret). The one write is `az vm identity assign` of the existing
+  managed identity to a new Azure VM, after every check (`tasks/assign.yml`). Graph app role and admin consent
+  belong to the identity and the app and survive the VM; they are not checked.
+- **Local database**: `recover_backup` reads the `olympos-self` manifests from `olympos_recover_sources`
+  (`azure_blob` with the owner's az session and `--auth-mode login`, or `dir` on the control node), picks the
+  copy that finished last over all sources (a destination group writes one copy per member; tie: first listed
+  source) or the pinned `olympos_recover_run_id`, fetches it to `.cache/recover/`, checks the zip's SHA-256
+  against that copy's manifest and takes `<database>.dump` out of it. The server role restores it before the
+  first start (`tasks/restore.yml`): into `olympos_restored` with `pg_restore --no-owner --exit-on-error` as
+  `olympos`, then that database replaces the empty `olympos` (docs/restore-olympos.md). The filters
+  `olympos_pick_backup` and `olympos_self_copy_problem` hold the choice, with unit tests.
+- **Never over data** (my call): a VM whose `olympos` database has `goose_db_version` is refused unless
+  `/var/lib/olympos/recovered-from.json` says an earlier `recover.yml` restored it; then the restore is skipped
+  and the run continues, so a re-run after a later failure works and a second run changes nothing. A failed
+  restore drops `olympos_restored`. Another installed version is refused (upgrades stay with `site.yml`).
+- **External database**: the server role installs only the PGDG client and renders `database.dsnRef`; no
+  PostgreSQL server, no pre-upgrade dump. `site.yml` refuses `olympos_database: external` (its azure role's
+  guards against new keys next to data rely on seeing the local database), so upgrading such a server is by
+  hand for now.
+- The dump stays on the control node only while the run needs it: `.cache/recover/` (0700) is removed when the
+  run succeeds, the copy on the VM right after the restore. `pg_restore` / server versions older than the
+  manifest's `tool_version` / `server_version` majors stop the run.
+- Tests: `tests/recover_cases.json` (fake az, storage included, through `tests/run_azure_cases.sh --cases`)
+  and `tests/run_recover_e2e.sh` (old VM, refused run, restore on a new VM, idempotent re-run, external
+  database; Ubuntu and Rocky containers).
 
 ## Approaches considered
 

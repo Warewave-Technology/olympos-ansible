@@ -1,0 +1,91 @@
+---
+# The KEK olympos-kek, the secrets olympos-hmac and olympos-oidc-client-secret and, with an external database,
+# the DSN secret must all exist. Only metadata is read: secret show runs with --query id, so no value is
+# printed. A missing one stops the run; one that is deleted but recoverable stops it with the recover command.
+- name: Record the keys and secrets the server needs
+  ansible.builtin.set_fact:
+    olympos_recover_secrets: >-
+      {{ [{'vault': azure_key_vault_name, 'name': olympos_hmac_secret_name},
+          {'vault': azure_key_vault_name, 'name': olympos_client_secret_name}]
+         + ([{'vault': olympos_database_dsn_ref | regex_replace('^kv://([^/]+)/.*$', '\1'),
+              'name': olympos_database_dsn_ref | regex_replace('^kv://[^/]+/', '')}]
+            if olympos_database == 'external' else []) }}
+
+- name: Look up the key olympos-kek
+  ansible.builtin.command:
+    argv: [az, keyvault, key, show, --vault-name, "{{ azure_key_vault_name }}", --name, "{{ olympos_kek_name }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  register: olympos_az_kek_show
+  changed_when: false
+  check_mode: false
+  failed_when: olympos_az_kek_show.rc != 0 and olympos_az_kek_show.stderr is not search('[(]KeyNotFound[)]')
+
+- name: Look up the secrets
+  ansible.builtin.command:
+    argv: [az, keyvault, secret, show, --vault-name, "{{ item.vault }}", --name, "{{ item.name }}",
+           --subscription, "{{ azure_subscription_id }}", --query, id, --output, tsv]
+  loop: "{{ olympos_recover_secrets }}"
+  loop_control:
+    label: "{{ item.vault }}/{{ item.name }}"
+  register: olympos_az_secret_show
+  changed_when: false
+  check_mode: false
+  failed_when: olympos_az_secret_show.rc != 0 and olympos_az_secret_show.stderr is not search('[(]SecretNotFound[)]')
+
+- name: Look for a deleted olympos-kek
+  ansible.builtin.command:
+    argv: [az, keyvault, key, show-deleted, --vault-name, "{{ azure_key_vault_name }}", --name, "{{ olympos_kek_name }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  register: olympos_az_kek_deleted
+  changed_when: false
+  check_mode: false
+  failed_when: olympos_az_kek_deleted.rc != 0 and olympos_az_kek_deleted.stderr is not search('[(]KeyNotFound[)]')
+  when: olympos_az_kek_show.rc != 0
+
+- name: Look for deleted secrets
+  ansible.builtin.command:
+    argv: [az, keyvault, secret, show-deleted, --vault-name, "{{ item.item.vault }}", --name, "{{ item.item.name }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  loop: "{{ olympos_az_secret_show.results | selectattr('rc', 'ne', 0) | list }}"
+  loop_control:
+    label: "{{ item.item.vault }}/{{ item.item.name }}"
+  register: olympos_az_secret_deleted
+  changed_when: false
+  check_mode: false
+  failed_when: olympos_az_secret_deleted.rc != 0 and olympos_az_secret_deleted.stderr is not search('[(]SecretNotFound[)]')
+
+- name: Record the KEK when it is deleted or missing
+  ansible.builtin.set_fact:
+    olympos_recover_commands: >-
+      {{ ['az keyvault key recover --vault-name ' ~ azure_key_vault_name ~ ' --name ' ~ olympos_kek_name
+          ~ ' --subscription ' ~ azure_subscription_id] if olympos_az_kek_deleted.rc | default(1) == 0 else [] }}
+    olympos_missing: >-
+      {{ [azure_key_vault_name ~ '/' ~ olympos_kek_name]
+         if olympos_az_kek_show.rc != 0 and olympos_az_kek_deleted.rc | default(1) != 0 else [] }}
+
+- name: Record the secrets that are deleted or missing
+  ansible.builtin.set_fact:
+    olympos_recover_commands: >-
+      {{ olympos_recover_commands + (['az keyvault secret recover --vault-name ' ~ item.item.item.vault ~ ' --name '
+         ~ item.item.item.name ~ ' --subscription ' ~ azure_subscription_id] if item.rc == 0 else []) }}
+    olympos_missing: "{{ olympos_missing + ([] if item.rc == 0 else [item.item.item.vault ~ '/' ~ item.item.item.name]) }}"
+  loop: "{{ olympos_az_secret_deleted.results }}"
+  loop_control:
+    label: "{{ item.item.item.vault }}/{{ item.item.item.name }}"
+
+- name: Stop when a key or secret is missing or deleted
+  ansible.builtin.fail:
+    msg: "{{ [olympos_deleted_text, olympos_missing_text] | select | join(' ') }}"
+  vars:
+    olympos_deleted_text: >-
+      {{ ('Deleted but recoverable; recover, then run recover.yml again: ' ~ olympos_recover_commands | join(' ; ') ~ '.')
+         if olympos_recover_commands | length > 0 else '' }}
+    olympos_missing_text: >-
+      {{ ('Missing: ' ~ olympos_missing | join(', ') ~ '. recover.yml never creates keys or secrets: a new ' ~ olympos_kek_name
+          ~ ' or ' ~ olympos_hmac_secret_name ~ ' makes the restored data unreadable, so point azure_key_vault_name at the'
+          ~ ' vault of the lost server.' ~ olympos_client_secret_text) if olympos_missing | length > 0 else '' }}
+    olympos_client_secret_text: >-
+      {{ (' ' ~ olympos_client_secret_name ~ ' protects no stored data: create it by hand as in "Rotating the client'
+          ~ ' secret by hand" in the README.') if (azure_key_vault_name ~ '/' ~ olympos_client_secret_name) in olympos_missing
+         else '' }}
+  when: olympos_recover_commands | length > 0 or olympos_missing | length > 0

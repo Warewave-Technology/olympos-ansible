@@ -29,9 +29,9 @@
       },
       'bootstrapAdmins': olympos_admin_object_ids,
       'keyVault': key_vault,
-      'database': {
-        'dsn': 'postgres:///olympos?host=/var/run/postgresql',
-      },
+      'database': (
+        {'dsn': 'postgres:///olympos?host=/var/run/postgresql'} if olympos_database == 'local'
+        else {'dsnRef': olympos_database_dsn_ref}),
       'backup': {
         'pgDumpDir': '/usr/lib/olympos/pg:/usr/lib/postgresql:/usr/pgsql-{major}/bin',
         'nfsRoot': olympos_state_dir ~ '/nfs',

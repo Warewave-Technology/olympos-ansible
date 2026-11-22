@@ -1,0 +1,142 @@
+---
+# recover.yml: the Azure objects of the lost server, adopted as they are. Nothing is created, rotated or
+# changed, with one exception: on an Azure VM the existing managed identity is assigned to the new VM when it
+# does not have it yet (identity.yml). Everything else is a read, and anything missing stops the run with the
+# command that fixes it, because a new KEK or HMAC key would make the restored data unreadable.
+#
+# Every task runs on the control node with the owner's az session (delegate_to: localhost), so the facts land
+# on the VM host for the server play: olympos_tenant_id, olympos_kv_name, olympos_app_client_id and
+# olympos_identity_client_id (Azure VM) or olympos_sp_client_id (VM outside Azure). No az login/logout/account
+# set: each call passes --subscription where the command takes one.
+- name: Adopt the existing Azure objects of the Olympos server
+  delegate_to: localhost
+  become: false
+  block:
+    - name: Stop when a required variable is missing
+      ansible.builtin.assert:
+        that: (lookup('ansible.builtin.vars', item, default='') | string | trim) != ''
+        fail_msg: "{{ item }} must be set in the inventory (see inventory/example.yml)."
+        quiet: true
+      loop: >-
+        {{ ['azure_subscription_id', 'azure_tenant_id', 'azure_resource_group', 'azure_key_vault_name']
+           + (['azure_identity_name', 'azure_vm_name', 'azure_vm_resource_group'] if olympos_azure_vm | bool
+              else ['azure_sp_name', 'olympos_sp_cert_path'])
+           + ([] if azure_app_client_id | length > 0 else ['azure_app_name'])
+           + (['olympos_database_dsn_ref'] if olympos_database == 'external' else []) }}
+
+    - name: Stop when the database settings are invalid
+      ansible.builtin.assert:
+        that:
+          - olympos_database in ['local', 'external']
+          - olympos_database == 'local' or olympos_database_dsn_ref is match('^kv://[^/]+/[^/]+$')
+        fail_msg: >-
+          olympos_database must be local or external, and an external database needs olympos_database_dsn_ref,
+          the Key Vault reference of the secret with its DSN (kv://<vault>/<secret>; got
+          '{{ olympos_database_dsn_ref }}').
+        quiet: true
+
+    - name: Read the tenant of the subscription
+      ansible.builtin.command:
+        argv: [az, account, show, --subscription, "{{ azure_subscription_id }}", --query, tenantId, --output, tsv]
+      register: olympos_az_sub_tenant
+      changed_when: false
+      check_mode: false
+
+    # az ad takes no --subscription: it acts on the tenant of the default subscription of the az session.
+    - name: Read the tenant az ad acts on
+      ansible.builtin.command:
+        argv: [az, account, show, --query, tenantId, --output, tsv]
+      register: olympos_az_default_tenant
+      changed_when: false
+      check_mode: false
+
+    - name: Stop when the subscription or the az session is in another tenant
+      ansible.builtin.assert:
+        that:
+          - olympos_az_sub_tenant.stdout | trim == azure_tenant_id
+          - olympos_az_default_tenant.stdout | trim == azure_tenant_id
+        fail_msg: >-
+          azure_tenant_id is {{ azure_tenant_id }}, but subscription {{ azure_subscription_id }} belongs to tenant
+          {{ olympos_az_sub_tenant.stdout | trim }} and az ad acts on tenant {{ olympos_az_default_tenant.stdout | trim }}
+          (the tenant of your default subscription). Fix the inventory, or make a subscription of tenant
+          {{ azure_tenant_id }} your default yourself (az account set); the playbook never changes your az session.
+        quiet: true
+
+    - name: Look up the Key Vault
+      ansible.builtin.command:
+        argv: [az, keyvault, show, --name, "{{ azure_key_vault_name }}", --subscription, "{{ azure_subscription_id }}", --output, json]
+      register: olympos_az_kv_show
+      changed_when: false
+      check_mode: false
+      failed_when: >-
+        olympos_az_kv_show.rc != 0
+        and olympos_az_kv_show.stderr is not search('not found within subscription|[(]ResourceNotFound[)]')
+
+    - name: List deleted Key Vaults
+      ansible.builtin.command:
+        argv: [az, keyvault, list-deleted, --resource-type, vault, --subscription, "{{ azure_subscription_id }}", --output, json]
+      register: olympos_az_kv_deleted
+      changed_when: false
+      check_mode: false
+      when: olympos_az_kv_show.rc != 0
+
+    - name: Stop when the Key Vault is missing
+      ansible.builtin.fail:
+        msg: >-
+          There is no Key Vault named {{ azure_key_vault_name }} (azure_key_vault_name) in subscription
+          {{ azure_subscription_id }}. {{ ('It is deleted but recoverable: az keyvault recover --name '
+          ~ azure_key_vault_name ~ ' --subscription ' ~ azure_subscription_id ~ ' , then run recover.yml again.')
+          if olympos_kv_recoverable else 'Point azure_key_vault_name at the vault of the lost server.' }}
+          recover.yml never creates a vault: the restored data is sealed with the KEK in the original one.
+      vars:
+        olympos_kv_recoverable: >-
+          {{ azure_key_vault_name | lower in (olympos_az_kv_deleted.stdout | default('[]', true) | from_json
+             | map(attribute='name') | map('lower') | list) }}
+      when: olympos_az_kv_show.rc != 0
+
+    - name: Record the vault
+      ansible.builtin.set_fact:
+        olympos_tenant_id: "{{ azure_tenant_id }}"
+        olympos_kv_name: "{{ azure_key_vault_name }}"
+        olympos_kv_id: "{{ (olympos_az_kv_show.stdout | from_json).id }}"
+
+    - name: Keys and secrets
+      ansible.builtin.import_tasks: keys.yml
+
+    - name: Look up the Entra sign-in app
+      ansible.builtin.command:
+        argv: >-
+          {{ ['az', 'ad', 'app', 'list']
+             + (['--app-id', azure_app_client_id] if azure_app_client_id | length > 0 else ['--display-name', azure_app_name])
+             + ['--output', 'json'] }}
+      register: olympos_az_app_list
+      changed_when: false
+      check_mode: false
+
+    # --display-name matches by prefix, so only exact names count.
+    - name: Record the matching sign-in apps
+      ansible.builtin.set_fact:
+        olympos_app_matches: >-
+          {{ olympos_az_app_list.stdout | from_json if azure_app_client_id | length > 0
+             else olympos_az_app_list.stdout | from_json | selectattr('displayName', 'equalto', azure_app_name) | list }}
+
+    - name: Stop unless exactly one sign-in app matches
+      ansible.builtin.fail:
+        msg: >-
+          {{ ('No Entra app registration has the client ID ' ~ azure_app_client_id ~ ' (azure_app_client_id).')
+             if azure_app_client_id | length > 0 else
+             (('No Entra app registration is named ' ~ azure_app_name ~ ' (azure_app_name).')
+              if olympos_app_matches | length == 0 else
+              (olympos_app_matches | length ~ ' Entra app registrations are named ' ~ azure_app_name ~ ' (client IDs '
+               ~ olympos_app_matches | map(attribute='appId') | join(', ') ~ '); set azure_app_client_id to the one'
+               ~ ' the lost server used.')) }}
+          recover.yml never creates a sign-in app; the client secret in {{ azure_key_vault_name }} belongs to the
+          existing one.
+      when: olympos_app_matches | length != 1
+
+    - name: Record the sign-in app
+      ansible.builtin.set_fact:
+        olympos_app_client_id: "{{ olympos_app_matches[0].appId }}"
+
+    - name: Server identity
+      ansible.builtin.import_tasks: identity.yml

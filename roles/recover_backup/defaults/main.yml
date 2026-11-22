@@ -1,0 +1,20 @@
+---
+# Where the olympos-self job wrote its dumps. List every member of its destination group that you can reach:
+# each member holds its own copy, and the newest restorable copy over all of them is taken (on a tie, the
+# source listed first). Two kinds:
+#   - type: azure_blob            read with your own az session (az storage blob ... --auth-mode login);
+#     account: stolymposbackup    you need Storage Blob Data Reader on the container
+#     container: olympos-backups
+#     prefix: ""                  the destination's prefix (empty when it has none)
+#     subscription: ""            optional, default azure_subscription_id
+#   - type: dir                   a directory on the control node with <run_id>.zip and <run_id>.manifest.json
+#     path: ~/olympos-restore     side by side (any depth), for example copied from S3 or an NFS export
+olympos_recover_sources: []
+# Restore this run instead of the newest one (the run_id of the manifest, a UUID).
+olympos_recover_run_id: ""
+# Per azure_blob source, how many of the newest manifests (by blob path, which holds the date) are read.
+olympos_recover_scan: 10
+# The manifests and the chosen copy are kept here (mode 0700) until recover.yml succeeds, so a re-run after a
+# failure does not download the dump again. The dump holds the whole Olympos database: keep this on the
+# control node only.
+olympos_recover_cache_dir: "{{ playbook_dir }}/.cache/recover"

@@ -14,6 +14,17 @@
   delegate_to: localhost
   become: false
   block:
+    # With an external database play 1 cannot see the data, so the guards that keep a new KEK or HMAC key away
+    # from existing data would not hold.
+    - name: Stop when the database is external
+      ansible.builtin.assert:
+        that: olympos_database | default('local') == 'local'
+        fail_msg: >-
+          site.yml installs Olympos with its local PostgreSQL only (olympos_database: local). A server on an external
+          database (olympos_database: external) is rebuilt with recover.yml, which only adopts the existing Azure
+          objects and never creates keys.
+        quiet: true
+
     - name: Stop when a required variable is missing
       ansible.builtin.assert:
         that: (lookup('ansible.builtin.vars', item, default='') | string | trim) != ''

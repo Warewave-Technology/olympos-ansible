@@ -1,0 +1,87 @@
+---
+# Rebuild a lost Olympos server on a new VM (README › Recover). The inventory is the one of the lost server
+# with the new VM's address. The Azure objects (Key Vault, KEK, HMAC key, Entra app, identity) are adopted
+# as they are, never created or rotated. Two cases, by olympos_database:
+#   local     PostgreSQL on the VM: the newest olympos-self copy from olympos_recover_sources is verified
+#             against its manifest and restored into the empty database before the server starts.
+#   external  for example Azure Database for PostgreSQL: the server is installed against the existing database
+#             (olympos_database_dsn_ref); no PostgreSQL server on the VM.
+- name: Inspect the VM
+  ansible.builtin.import_playbook: facts.yml
+
+# Read-only. A VM that already has Olympos data is only accepted when an earlier recover.yml restored it
+# (marker file), so a dump is never restored over data, and a re-run after a later failure goes on from there.
+- name: Check that the VM can be recovered
+  hosts: olympos
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Stop when olympos_database is invalid
+      ansible.builtin.assert:
+        that: olympos_database | default('local') in ['local', 'external']
+        fail_msg: "olympos_database must be local or external (got {{ olympos_database | default('local') }})."
+        quiet: true
+
+    - name: Stop when another version of olympos-server is installed
+      ansible.builtin.assert:
+        that: >-
+          olympos_installed_version | length == 0
+          or (olympos_installed_version | regex_replace('-[^-]*$', '') | regex_replace('~', '-'))
+             == (olympos_version | default('') | regex_replace('^v', ''))
+        fail_msg: >-
+          olympos-server {{ olympos_installed_version }} is installed on {{ inventory_hostname }}, not
+          {{ olympos_version | default('(olympos_version is not set)') }}. recover.yml installs the inventory's
+          version on a new VM; upgrade with site.yml after the recovery.
+        quiet: true
+
+    - name: Look for the marker of an earlier restore
+      ansible.builtin.stat:
+        path: /var/lib/olympos/recovered-from.json
+      become: true
+      register: olympos_restore_marker_stat
+      when: olympos_database | default('local') == 'local'
+
+    - name: Stop when the VM already has Olympos data that recover.yml did not restore
+      ansible.builtin.assert:
+        that: not olympos_db_has_data | bool or olympos_restore_marker_stat.stat.exists
+        fail_msg: >-
+          {{ inventory_hostname }} already has an Olympos database with data (table goose_db_version in the database
+          olympos), and no earlier recover.yml restored it. recover.yml restores only into an empty database: check
+          ansible_host (is this the new VM?). To keep this data, run site.yml instead.
+        quiet: true
+      when: olympos_database | default('local') == 'local'
+
+    - name: Decide whether a dump is restored
+      ansible.builtin.set_fact:
+        olympos_recover_restore: "{{ olympos_database | default('local') == 'local' and not olympos_db_has_data | bool }}"
+
+# Runs per VM host but its tasks execute on the control node (delegate_to: localhost inside the roles).
+- name: Release verification, existing Azure objects and the backup
+  hosts: olympos
+  gather_facts: false
+  become: false
+  roles:
+    - role: release
+    - role: recover_azure
+    - role: recover_backup
+      when: olympos_recover_restore | bool
+  tasks:
+    # The one change in Azure, after every check above (roles/recover_azure/tasks/assign.yml).
+    - name: Give an Azure VM the existing managed identity
+      ansible.builtin.include_role:
+        name: recover_azure
+        tasks_from: assign.yml
+
+- name: Install the Olympos server and restore its database
+  hosts: olympos
+  become: true
+  roles:
+    - role: server
+  post_tasks:
+    # The fetched copy and its dump hold the whole Olympos database: removed once the server is back.
+    - name: Remove the recover cache on the control node
+      ansible.builtin.file:
+        path: "{{ olympos_recover_cache_dir | default(playbook_dir ~ '/.cache/recover') }}"
+        state: absent
+      delegate_to: localhost
+      become: false

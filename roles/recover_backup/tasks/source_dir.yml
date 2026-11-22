@@ -1,0 +1,38 @@
+---
+# One dir source (olympos_source, index olympos_source_index): every *.manifest.json below the directory on
+# the control node, with its zip next to it, is added to olympos_recover_candidates.
+- name: Work out the directory of the source
+  ansible.builtin.set_fact:
+    olympos_source_label: "dir {{ olympos_source.path }}"
+    olympos_source_path: "{{ olympos_source.path | expanduser }}"
+
+- name: Look at the directory
+  ansible.builtin.stat:
+    path: "{{ olympos_source_path }}"
+  register: olympos_source_stat
+
+- name: Record the source as unreadable
+  ansible.builtin.set_fact:
+    olympos_recover_unreachable: "{{ olympos_recover_unreachable + [{'source': olympos_source_label, 'error': 'not a directory'}] }}"
+  when: not (olympos_source_stat.stat.isdir | default(false))
+
+- name: Find the manifests
+  ansible.builtin.find:
+    paths: "{{ olympos_source_path }}"
+    patterns: "*.manifest.json"
+    recurse: true
+  register: olympos_source_found
+  when: olympos_source_stat.stat.isdir | default(false)
+
+- name: Add the manifests to the candidates
+  ansible.builtin.set_fact:
+    olympos_recover_candidates: >-
+      {{ olympos_recover_candidates + [{
+           'kind': 'dir', 'source': olympos_source_label, 'source_index': olympos_source_index, 'name': item.path,
+           'manifest': olympos_manifest,
+           'zip': (item.path | dirname) ~ '/' ~ (olympos_manifest.blob.path | default('') | basename)}] }}
+  vars:
+    olympos_manifest: "{{ lookup('ansible.builtin.file', item.path) | from_json }}"
+  loop: "{{ olympos_source_found.files | default([]) | sort(attribute='path') }}"
+  loop_control:
+    label: "{{ item.path }}"

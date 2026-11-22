@@ -21,13 +21,17 @@
       - olympos_ui_port | int > 0
       - (olympos_identity_client_id | default('') | length > 0) if olympos_azure_vm | bool else (olympos_sp_client_id | default('') | length > 0)
       - olympos_azure_vm | bool or olympos_sp_cert_path | length > 0
+      - olympos_database in ['local', 'external']
+      - olympos_database == 'local' or olympos_database_dsn_ref is match('^kv://[^/]+/[^/]+$')
+      - olympos_restore_dump | length == 0 or olympos_database == 'local'
     fail_msg: >-
       A required input is missing or invalid. The inventory must set olympos_version, olympos_public_url
       (https://...), olympos_gateway_url, olympos_admin_object_ids, olympos_tls_cert_path and
       olympos_tls_key_path, and with olympos_azure_vm: false also olympos_sp_cert_path. The release and azure
       plays provide olympos_package_path, olympos_package_name, olympos_tenant_id, olympos_app_client_id,
       olympos_kv_name and olympos_identity_client_id (olympos_sp_client_id with olympos_azure_vm: false): run
-      the whole playbook, or pass them with -e when running only --tags server.
+      the whole playbook, or pass them with -e when running only --tags server. olympos_database is local or
+      external; external needs olympos_database_dsn_ref (kv://<vault>/<secret>).
     quiet: true
 
 # The files on the control node. Paths from the inventory may start with ~.
@@ -79,6 +83,16 @@
     fail_msg: "installed {{ olympos_installed_version }} is newer than {{ olympos_version }}: downgrades are not supported"
     quiet: true
 
+# The pre-upgrade dump (package.yml) is taken from the local PostgreSQL only.
+- name: Stop on an upgrade with an external database
+  ansible.builtin.assert:
+    that: not (olympos_installed_older | bool and olympos_database == 'external')
+    fail_msg: >-
+      installed {{ olympos_installed_version }} is older than {{ olympos_version }}, and the database is external:
+      the playbook takes its pre-upgrade dump from a local PostgreSQL only. Back up the external database
+      (for example with a point-in-time restore point) and upgrade the package by hand.
+    quiet: true
+
 # Nothing to install when the VM already has the requested version.
 - name: Decide whether the package is installed
   ansible.builtin.set_fact:
@@ -89,6 +103,10 @@
 
 - name: Package
   ansible.builtin.import_tasks: package.yml
+
+- name: Restore of an olympos-self dump (recover.yml)
+  ansible.builtin.import_tasks: restore.yml
+  when: olympos_restore_dump | length > 0
 
 - name: Configuration, TLS and drop-in
   ansible.builtin.import_tasks: config.yml

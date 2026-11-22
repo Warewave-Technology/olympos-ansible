@@ -1,0 +1,39 @@
+---
+# Runs only the Azure and backup part of recover.yml (roles recover_azure and recover_backup) against the
+# control node, without a VM, for tests/run_azure_cases.sh --cases tests/recover_cases.json (fake az first on
+# PATH). With azure_only_facts_file set, the facts the roles produce are written there as JSON.
+- name: Recover roles only
+  hosts: localhost
+  gather_facts: false
+  roles:
+    - role: recover_azure
+    - role: recover_backup
+      when: olympos_database | default('local') == 'local'
+  tasks:
+    - name: Give an Azure VM the existing managed identity
+      ansible.builtin.include_role:
+        name: recover_azure
+        tasks_from: assign.yml
+  post_tasks:
+    - name: Compute the SHA-256 of the dump on the control node
+      ansible.builtin.stat:
+        path: "{{ olympos_restore_dump }}"
+        checksum_algorithm: sha256
+      register: recover_only_dump
+      when: olympos_restore_dump is defined
+
+    - name: Write the facts the roles produced
+      ansible.builtin.copy:
+        content: >-
+          {{ {'olympos_tenant_id': olympos_tenant_id | default(''),
+              'olympos_app_client_id': olympos_app_client_id | default(''),
+              'olympos_identity_client_id': olympos_identity_client_id | default(''),
+              'olympos_sp_client_id': olympos_sp_client_id | default(''),
+              'olympos_kv_name': olympos_kv_name | default(''),
+              'olympos_restore_run_id': (olympos_restore_manifest | default({})).run_id | default(''),
+              'olympos_restore_source': olympos_restore_source | default(''),
+              'olympos_restore_dump_sha256': recover_only_dump.stat.checksum | default('')} | to_nice_json }}
+        dest: "{{ azure_only_facts_file }}"
+        mode: "0600"
+      changed_when: false  # test plumbing, not a change the roles made
+      when: azure_only_facts_file is defined

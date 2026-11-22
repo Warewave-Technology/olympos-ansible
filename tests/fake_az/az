@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # FAKE_AZ_MARKER: tests/run_azure_cases.sh refuses to run unless `az` on PATH is this file.
-"""A fake Azure CLI for the azure role tests. Python 3 standard library only.
+"""A fake Azure CLI for the azure, recover_azure and recover_backup role tests. Python 3 standard library only.
 
-It supports exactly the az subcommands and options the azure role uses and rejects anything else
+It supports exactly the az subcommands and options those roles use and rejects anything else
 (exit 2, like az's argument parser), so a typo in the role fails the tests instead of passing silently.
 
 State lives in the JSON file $FAKE_AZ_STATE. Every call appends its argv as one JSON array per line to
@@ -16,6 +16,10 @@ The state key "deny" (a list of substrings) makes matching Graph calls fail with
 Authorization_RequestDenied, as for an account without the needed Entra role; "unauthorized" makes them
 fail with 401 Unauthorized instead.
 
+Storage (recover.yml): the state key "storage_accounts" maps an account to {"containers": {<container>:
+{<blob name>: {"file": <path of the content on disk>}}}}; "denied": true answers like an account where the
+signed-in user has no Storage Blob Data role. Only --auth-mode login is accepted (the owner's own session).
+
 Errors and exit codes follow the real CLI (azure-cli 2.71, read from its source): az prints
 "ERROR: <message>" on stderr; a 404 from ARM or Key Vault exits 3 with "(<Code>) <message>";
 `az keyvault show --name` without --resource-group exits 1 with "The Vault '<name>' not found within
@@ -27,6 +31,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import uuid
 
@@ -797,6 +802,47 @@ def c_rest(state, opts, argv, sub):
     return ra
 
 
+def storage_container(state, opts):
+    if one(opts, "--auth-mode") != "login":
+        raise AzError("fake az: only --auth-mode login is supported (the owner's own session, no account keys)", 2)
+    account = one(opts, "--account-name")
+    a = state.get("storage_accounts", {}).get(account)
+    if a is None:
+        raise AzError("<urllib3.connection.HTTPSConnection object>: Failed to resolve '{}.blob.core.windows.net' "
+                      "([Errno 8] nodename nor servname provided, or not known)".format(account), 1)
+    if a.get("denied"):
+        raise AzError("You do not have the required permissions needed to perform this operation.\nDepending on "
+                      "your operation, you may need to be assigned one of the following roles:\n    "
+                      "\"Storage Blob Data Owner\"\n    \"Storage Blob Data Contributor\"\n    "
+                      "\"Storage Blob Data Reader\"", 1)
+    c = a.get("containers", {}).get(one(opts, "--container-name"))
+    if c is None:
+        raise AzError("The specified container does not exist.\nErrorCode:ContainerNotFound", 1)
+    return c
+
+
+def c_blob_list(state, opts, argv, sub):
+    c = storage_container(state, opts)
+    n = one(opts, "--num-results", required=False)
+    if n not in (None, "*") and not (n or "").isdigit():
+        raise AzError("argument --num-results: invalid value: '{}'".format(n), 2)
+    prefix = one(opts, "--prefix", required=False) or ""
+    names = sorted(b for b in c if b.startswith(prefix))
+    if n not in (None, "*"):
+        names = names[:int(n)]
+    return [{"name": b, "properties": {"contentLength": os.path.getsize(c[b]["file"]), "blobType": "BlockBlob"}}
+            for b in names]
+
+
+def c_blob_download(state, opts, argv, sub):
+    c = storage_container(state, opts)
+    blob = c.get(one(opts, "--name"))
+    if blob is None:
+        raise AzError("The specified blob does not exist.\nErrorCode:BlobNotFound", 1)
+    shutil.copyfile(blob["file"], one(opts, "--file"))
+    return {"name": one(opts, "--name"), "properties": {"contentLength": os.path.getsize(blob["file"])}}
+
+
 COMMANDS = {
     ("account", "show"): (c_account_show, set()),
     ("ad", "signed-in-user", "show"): (c_signed_in_user, set()),
@@ -833,6 +879,10 @@ COMMANDS = {
     ("ad", "sp", "create"): (c_sp_create, {"--id"}),
     ("ad", "sp", "update"): (c_sp_update, {"--id", "--set"}),
     ("rest",): (c_rest, {"--method", "--url", "--body"}),
+    ("storage", "blob", "list"): (c_blob_list, {"--auth-mode", "--account-name", "--container-name", "--prefix",
+                                                "--num-results"}),
+    ("storage", "blob", "download"): (c_blob_download, {"--auth-mode", "--account-name", "--container-name", "--name",
+                                                        "--file"}),
 }
 
 

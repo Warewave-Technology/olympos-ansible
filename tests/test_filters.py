@@ -63,5 +63,81 @@ class PackageNameTest(unittest.TestCase):
             self.f("v0.1.0", "debian", "x86_64")
 
 
+class PgMajorTest(unittest.TestCase):
+    def setUp(self):
+        self.f = _load().olympos_pg_major
+
+    def test_tool_version(self):
+        self.assertEqual(self.f("pg_dump (PostgreSQL) 17.4"), 17)
+
+    def test_server_version(self):
+        self.assertEqual(self.f("16.4 (Ubuntu 16.4-1.pgdg24.04+1)"), 16)
+
+    def test_nothing(self):
+        for bad in ("", None, "unknown"):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.f(bad), 0)
+
+
+def _manifest(run_id, finished_at, **over):
+    m = {
+        "format": "olympos.backup.manifest/v1",
+        "run_id": run_id,
+        "target": {"id": "olympos-self"},
+        "engine": "postgresql",
+        "finished_at": finished_at,
+        "blob": {"path": f"p/olympos/olympos/olympos-db/postgresql/2026/11/23/{run_id}.zip", "ext": "zip",
+                 "sha256": "a" * 64},
+        "details": {"system": "olympos-self", "database": "olympos"},
+    }
+    m.update(over)
+    return m
+
+
+class PickBackupTest(unittest.TestCase):
+    def setUp(self):
+        mod = _load()
+        self.pick = mod.olympos_pick_backup
+        self.problem = mod.olympos_self_copy_problem
+
+    def test_latest_wins_across_sources(self):
+        old = {"manifest": _manifest("r1", "2026-11-22T03:00:00.5Z"), "source_index": 0}
+        new = {"manifest": _manifest("r2", "2026-11-23T03:00:00Z"), "source_index": 1}
+        self.assertIs(self.pick([old, new]), new)
+
+    def test_fraction_digits_do_not_change_the_order(self):
+        # Go drops trailing zeros: 03:00:00Z is earlier than 03:00:00.1Z, although "Z" sorts after ".".
+        a = {"manifest": _manifest("r1", "2026-11-23T03:00:00Z"), "source_index": 0}
+        b = {"manifest": _manifest("r2", "2026-11-23T03:00:00.1Z"), "source_index": 0}
+        self.assertIs(self.pick([a, b]), b)
+
+    def test_tie_goes_to_the_first_source(self):
+        a = {"manifest": _manifest("r1", "2026-11-23T03:00:00Z"), "source_index": 1}
+        b = {"manifest": _manifest("r1", "2026-11-23T03:00:00Z"), "source_index": 0}
+        self.assertIs(self.pick([a, b]), b)
+
+    def test_pinned_run(self):
+        old = {"manifest": _manifest("R1", "2026-11-22T03:00:00Z"), "source_index": 0}
+        new = {"manifest": _manifest("r2", "2026-11-23T03:00:00Z"), "source_index": 0}
+        self.assertIs(self.pick([old, new], "r1"), old)
+        self.assertEqual(self.pick([old, new], "r3"), {})
+
+    def test_other_targets_and_test_runs_are_ignored(self):
+        other = {"manifest": _manifest("r9", "2026-11-24T00:00:00Z", target={"id": "x"}), "source_index": 0}
+        test = {"manifest": _manifest("r8", "2026-11-24T00:00:00Z", test=True), "source_index": 0}
+        good = {"manifest": _manifest("r1", "2026-11-20T00:00:00Z"), "source_index": 0}
+        self.assertIs(self.pick([other, test, good]), good)
+        self.assertEqual(self.pick([other, test]), {})
+        self.assertEqual(self.pick([]), {})
+
+    def test_problems(self):
+        self.assertEqual(self.problem(_manifest("r1", "2026-11-20T00:00:00Z")), "")
+        self.assertIn("sha256", self.problem(_manifest("r1", "2026-11-20T00:00:00Z", blob={"path": "x.zip", "ext": "zip"})))
+        self.assertIn("finished_at", self.problem(_manifest("r1", "yesterday")))
+        self.assertIn("format", self.problem(_manifest("r1", "2026-11-20T00:00:00Z", format="v0")))
+        self.assertIn("database", self.problem(_manifest("r1", "2026-11-20T00:00:00Z", details={"database": "../x"})))
+        self.assertEqual(self.problem([]), "not a JSON object")
+
+
 if __name__ == "__main__":
     unittest.main()

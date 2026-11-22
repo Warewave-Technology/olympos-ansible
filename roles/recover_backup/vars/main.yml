@@ -1,0 +1,4 @@
+---
+# Where olympos-self writes below a destination's prefix (internal/backup/self.go in the Olympos repository):
+# <prefix>/olympos/olympos/olympos-db/postgresql/YYYY/MM/DD/<run_id>.zip and <run_id>.manifest.json.
+olympos_self_blob_dir: olympos/olympos/olympos-db/postgresql/

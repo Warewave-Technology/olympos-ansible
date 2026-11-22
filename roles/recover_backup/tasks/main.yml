@@ -1,0 +1,184 @@
+---
+# recover.yml, local database only: find the newest olympos-self copy in olympos_recover_sources, fetch it to
+# the control node, check its SHA-256 against its own manifest and take the database dump out of the zip, as in
+# docs/restore-olympos.md of the Olympos repository. Nothing is written to a source and nothing reaches the VM
+# here; the server role restores the dump (roles/server/tasks/restore.yml). Sets olympos_restore_dump (the
+# .dump on the control node), olympos_restore_manifest and olympos_restore_source.
+- name: Find, fetch and verify the olympos-self dump on the control node
+  delegate_to: localhost
+  become: false
+  block:
+    - name: Stop when the backup sources are missing or invalid
+      ansible.builtin.assert:
+        that:
+          - olympos_recover_sources is sequence
+          - olympos_recover_sources is not string
+          - olympos_recover_sources | length > 0
+          - olympos_recover_sources | rejectattr('type', 'defined') | list | length == 0
+          - olympos_recover_sources | map(attribute='type') | difference(['azure_blob', 'dir']) | length == 0
+          - olympos_recover_sources | selectattr('type', 'equalto', 'azure_blob') | rejectattr('account', 'defined') | list | length == 0
+          - olympos_recover_sources | selectattr('type', 'equalto', 'azure_blob') | rejectattr('container', 'defined') | list | length == 0
+          - olympos_recover_sources | selectattr('type', 'equalto', 'dir') | rejectattr('path', 'defined') | list | length == 0
+          - olympos_recover_run_id | length == 0 or olympos_recover_run_id is match('^[0-9a-fA-F-]{36}$')
+        fail_msg: >-
+          olympos_recover_sources must list where the olympos-self job wrote its dumps: entries of type azure_blob
+          (account, container, optional prefix and subscription) or dir (path on the control node); see
+          inventory/example.yml. olympos_recover_run_id, when set, is the run_id (UUID) of the copy to restore.
+        quiet: true
+
+    - name: Create the recover cache directory
+      ansible.builtin.file:
+        path: "{{ olympos_recover_cache_dir }}"
+        state: directory
+        mode: "0700"
+
+    # Manifests are read afresh on every run.
+    - name: Remove the manifests of an earlier run
+      ansible.builtin.file:
+        path: "{{ olympos_recover_cache_dir }}/manifests"
+        state: absent
+      changed_when: false  # scratch space on the control node
+
+    - name: Create the manifest directory
+      ansible.builtin.file:
+        path: "{{ olympos_recover_cache_dir }}/manifests"
+        state: directory
+        mode: "0700"
+      changed_when: false  # scratch space on the control node
+
+    - name: Start the lists of copies and unreachable sources
+      ansible.builtin.set_fact:
+        olympos_recover_candidates: []
+        olympos_recover_unreachable: []
+
+    - name: Read the manifests of each source
+      ansible.builtin.include_tasks: "source_{{ olympos_source.type }}.yml"
+      loop: "{{ olympos_recover_sources }}"
+      loop_control:
+        loop_var: olympos_source
+        index_var: olympos_source_index
+        label: >-
+          {{ olympos_source.type }}
+          {{ olympos_source.path | default(olympos_source.account | default('') ~ '/' ~ olympos_source.container | default('')) }}
+
+    - name: Report the sources that could not be read
+      ansible.builtin.debug:
+        msg: "Could not read {{ item.source }}: {{ item.error }}"
+      loop: "{{ olympos_recover_unreachable }}"
+      loop_control:
+        label: "{{ item.source }}"
+
+    - name: Pick the copy to restore
+      ansible.builtin.set_fact:
+        olympos_recover_choice: "{{ olympos_recover_candidates | olympos_pick_backup(olympos_recover_run_id) }}"
+
+    - name: Stop when no restorable copy was found
+      ansible.builtin.fail:
+        msg: >-
+          No restorable olympos-self copy{{ (' of run ' ~ olympos_recover_run_id) if olympos_recover_run_id | length > 0 else '' }}
+          in olympos_recover_sources: {{ olympos_recover_candidates | length }} manifest(s) read,
+          {{ olympos_recover_unreachable | length }} source(s) unreadable
+          ({{ olympos_recover_unreachable | map(attribute='source') | join(', ') or 'none' }}).
+          {{ ('Not restorable: ' ~ olympos_recover_rejected | join('; ') ~ '.') if olympos_recover_rejected | length > 0 else '' }}
+          Check that the sources are the destinations of the olympos-self job (Backups > Olympos database) with the
+          right prefix, and that you can read them.
+      vars:
+        olympos_recover_rejected: >-
+          {{ olympos_recover_candidates | map(attribute='manifest') | map('olympos_self_copy_problem')
+             | zip(olympos_recover_candidates | map(attribute='name')) | rejectattr('0', 'equalto', '')
+             | map('reverse') | map('join', ': ') | list }}
+      when: olympos_recover_choice | length == 0
+
+    - name: Show the copy that is restored
+      ansible.builtin.debug:
+        msg: >-
+          Restoring run {{ olympos_recover_choice.manifest.run_id }}, finished {{ olympos_recover_choice.manifest.finished_at }},
+          database {{ olympos_recover_choice.manifest.details.database }}, from {{ olympos_recover_choice.source }}
+          ({{ olympos_recover_choice.name }}{{ (', destination ' ~ olympos_recover_choice.manifest.destination.name)
+          if olympos_recover_choice.manifest.destination.name is defined else '' }}{{ (', group '
+          ~ olympos_recover_choice.manifest.group.name) if olympos_recover_choice.manifest.group.name is defined else '' }}).
+
+    - name: Work out the local files of the copy
+      ansible.builtin.set_fact:
+        olympos_recover_zip: >-
+          {{ olympos_recover_choice.zip if olympos_recover_choice.kind == 'dir'
+             else olympos_recover_cache_dir ~ '/' ~ olympos_recover_choice.manifest.run_id ~ '.zip' }}
+        olympos_recover_dump: "{{ olympos_recover_cache_dir }}/{{ olympos_recover_choice.manifest.run_id }}.dump"
+        olympos_recover_sha256: "{{ olympos_recover_choice.manifest.blob.sha256 }}"
+
+    - name: Look at a copy fetched by an earlier run
+      ansible.builtin.stat:
+        path: "{{ olympos_recover_zip }}"
+        checksum_algorithm: sha256
+      register: olympos_recover_zip_cached
+      when: olympos_recover_choice.kind == 'azure_blob'
+
+    # The blob path comes from the manifest; it must lie next to the manifest it was listed with.
+    - name: Download the copy
+      ansible.builtin.command:
+        argv: [az, storage, blob, download, --auth-mode, login, --account-name, "{{ olympos_recover_choice.account }}",
+               --container-name, "{{ olympos_recover_choice.container }}", --name, "{{ olympos_recover_choice.manifest.blob.path }}",
+               --file, "{{ olympos_recover_zip }}", --subscription, "{{ olympos_recover_choice.subscription }}", --output, none]
+      changed_when: false  # a file in the control node's cache
+      when:
+        - olympos_recover_choice.kind == 'azure_blob'
+        - olympos_recover_choice.manifest.blob.path | dirname == olympos_recover_choice.name | dirname
+        - not olympos_recover_zip_cached.stat.exists or olympos_recover_zip_cached.stat.checksum != olympos_recover_sha256
+
+    - name: Compute the SHA-256 of the copy
+      ansible.builtin.stat:
+        path: "{{ olympos_recover_zip }}"
+        checksum_algorithm: sha256
+      register: olympos_recover_zip_stat
+
+    - name: Remove a downloaded copy whose checksum does not match
+      ansible.builtin.file:
+        path: "{{ olympos_recover_zip }}"
+        state: absent
+      changed_when: false  # a file in the control node's cache
+      when:
+        - olympos_recover_choice.kind == 'azure_blob'
+        - olympos_recover_zip_stat.stat.checksum | default('') != olympos_recover_sha256
+
+    - name: Stop when the checksum does not match the manifest
+      ansible.builtin.fail:
+        msg: >-
+          {{ olympos_recover_choice.name | regex_replace('manifest\.json$', 'zip') }} from {{ olympos_recover_choice.source }}
+          {{ olympos_recover_found }}, but its manifest says {{ olympos_recover_sha256 }}. Nothing was restored. Another
+          member of the destination group holds its own copy: list that member first in olympos_recover_sources, or pin
+          an older run with olympos_recover_run_id.
+      vars:
+        olympos_recover_found: >-
+          {{ ('has the SHA-256 ' ~ olympos_recover_zip_stat.stat.checksum) if olympos_recover_zip_stat.stat.exists
+             else 'could not be fetched (or does not lie next to its manifest)' }}
+      when: olympos_recover_zip_stat.stat.checksum | default('') != olympos_recover_sha256
+
+    - name: Remove a dump left by an earlier run
+      ansible.builtin.file:
+        path: "{{ olympos_recover_dump }}"
+        state: absent
+      changed_when: false  # a file in the control node's cache
+
+    # pg_dump -Fc of the database is the zip entry <database>.dump (internal/backup/engines/postgres).
+    - name: Take the database dump out of the zip
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -I
+          - -c
+          - |
+            import os, shutil, sys, zipfile
+            with zipfile.ZipFile(sys.argv[1]) as z, z.open(sys.argv[2]) as src:
+                fd = os.open(sys.argv[3], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+          - "{{ olympos_recover_zip }}"
+          - "{{ olympos_recover_choice.manifest.details.database }}.dump"
+          - "{{ olympos_recover_dump }}"
+      changed_when: false  # a file in the control node's cache
+
+    - name: Record the dump to restore
+      ansible.builtin.set_fact:
+        olympos_restore_dump: "{{ olympos_recover_dump }}"
+        olympos_restore_manifest: "{{ olympos_recover_choice.manifest }}"
+        olympos_restore_source: "{{ olympos_recover_choice.source }} {{ olympos_recover_choice.name }}"

@@ -1,5 +1,15 @@
 ---
 olympos_azure_vm: true
+# Olympos' own database: local (PostgreSQL 16 on this VM, the default) or external (for example Azure Database
+# for PostgreSQL, through database.dsnRef). site.yml installs only with a local database; recover.yml does both.
+olympos_database: local
+# External database only: the kv://<vault>/<secret> reference of an existing secret that holds the DSN.
+# The playbook never reads the secret; the server resolves it at start.
+olympos_database_dsn_ref: ""
+# recover.yml only: the verified olympos-self dump on the control node, restored into the empty database
+# olympos before the first start (tasks/restore.yml), and the manifest it came with.
+olympos_restore_dump: ""
+olympos_restore_manifest: {}
 # Port the Olympos UI listens on (HTTPS, served by Olympos itself).
 olympos_ui_port: 443
 # Deep-merged into the `olympos:` section of /etc/olympos/config.yaml.

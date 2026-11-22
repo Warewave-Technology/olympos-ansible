@@ -1,0 +1,160 @@
+---
+# recover.yml only: restore the verified olympos-self dump (olympos_restore_dump, on the control node) into
+# the local PostgreSQL before the server starts for the first time, as in docs/restore-olympos.md of the Olympos
+# repository: into a new database olympos_restored with pg_restore --no-owner --exit-on-error as the olympos
+# user (the pg_restore of the dump's pg_dump major, vars/main.yml), then that database takes the place of the
+# empty olympos that postgres.yml created. A failed restore drops olympos_restored again, so the next run starts
+# from the same empty state.
+# Afterwards a marker file records which copy was restored; recover.yml reads it on a re-run and does not
+# restore a second time.
+- name: Stop when the dump needs a newer pg_restore or PostgreSQL server
+  ansible.builtin.assert:
+    that:
+      - olympos_restore_tool_major | int <= olympos_pg_client_major | int
+      - olympos_restore_server_major | int <= olympos_pg_server_major | int
+    fail_msg: >-
+      The dump of run {{ olympos_restore_manifest.run_id }} was written by {{ olympos_restore_manifest.tool_version
+      | default('an unknown pg_dump') }} from PostgreSQL {{ olympos_restore_manifest.server_version | default('unknown') }}.
+      This VM has pg_restore {{ olympos_pg_client_major }} and PostgreSQL {{ olympos_pg_server_major }}; restore
+      needs a pg_restore with at least the major version of the pg_dump and a server at least as new as the
+      source. Restore it by hand (docs/restore-olympos.md) on a VM with newer PostgreSQL packages.
+    quiet: true
+  vars:
+    olympos_restore_tool_major: "{{ olympos_restore_manifest.tool_version | default('') | olympos_pg_major }}"
+    olympos_restore_server_major: "{{ olympos_restore_manifest.server_version | default('') | olympos_pg_major }}"
+
+# Olympos dumps its own PostgreSQL 16 with pg_dump 16 (the lowest major at least the server's). A dump by a
+# newer pg_dump needs that newer pg_restore, and pg_restore 17 sends "SET transaction_timeout", which
+# PostgreSQL 16 rejects.
+- name: Stop when the dump was written by a pg_dump newer than the PostgreSQL server
+  ansible.builtin.assert:
+    that: olympos_restore_tool_major | int <= olympos_pg_server_major | int
+    fail_msg: >-
+      The dump of run {{ olympos_restore_manifest.run_id }} was written by {{ olympos_restore_manifest.tool_version
+      | default('') }}, newer than PostgreSQL {{ olympos_pg_server_major }} on this VM, and pg_restore
+      {{ olympos_restore_tool_major }} cannot restore into it directly (it sends SET transaction_timeout). Restore it
+      by hand through a script without that line, for example:
+      pg_restore -f - --no-owner olympos.dump | grep -v '^SET transaction_timeout' | sudo -u olympos psql -v
+      ON_ERROR_STOP=1 -d olympos_restored
+    quiet: true
+  vars:
+    olympos_restore_tool_major: "{{ olympos_restore_manifest.tool_version | default('') | olympos_pg_major }}"
+
+# The package's postinst does not start the service, but a unit left running by an earlier attempt would
+# hold a connection to the empty database olympos.
+- name: Stop olympos-server before the restore
+  ansible.builtin.systemd_service:
+    name: olympos-server
+    state: stopped
+
+- name: Create the restore directory
+  ansible.builtin.file:
+    path: "{{ olympos_state_dir }}/restore"
+    state: directory
+    owner: olympos
+    group: olympos
+    mode: "0700"
+
+- name: Restore the dump into olympos_restored
+  block:
+    - name: Copy the dump to the VM
+      ansible.builtin.copy:
+        src: "{{ olympos_restore_dump }}"
+        dest: "{{ olympos_restore_vm_dump }}"
+        owner: olympos
+        group: olympos
+        mode: "0600"
+
+    - name: Drop olympos_restored left by an earlier attempt
+      ansible.builtin.command:
+        argv: [dropdb, --if-exists, olympos_restored]
+        chdir: /
+      become: true
+      become_user: postgres
+      changed_when: false  # absent before and after a run that gets this far
+
+    - name: Create the empty database olympos_restored
+      ansible.builtin.command:
+        argv: [createdb, -O, olympos, olympos_restored]
+        chdir: /
+      become: true
+      become_user: postgres
+      changed_when: true
+
+    - name: Run pg_restore into olympos_restored
+      ansible.builtin.command:
+        argv: ["{{ olympos_pg_restore_bin }}", -d, "host=/var/run/postgresql dbname=olympos_restored", --no-owner,
+               --exit-on-error, "{{ olympos_restore_vm_dump }}"]
+        chdir: "{{ olympos_state_dir }}"
+      become: true
+      become_user: olympos
+      register: olympos_pg_restore
+      changed_when: true
+
+    - name: Look for the Olympos migration table in olympos_restored
+      ansible.builtin.command:
+        argv: [psql, -d, olympos_restored, -Atc, "select to_regclass('goose_db_version')"]
+        chdir: /
+      become: true
+      become_user: postgres
+      register: olympos_restored_goose
+      changed_when: false
+      failed_when: olympos_restored_goose.rc != 0 or olympos_restored_goose.stdout | trim != 'goose_db_version'
+
+    # play 1 found no goose_db_version in olympos, and postgres.yml created it if it was missing: the
+    # database that is replaced holds no Olympos data. Asked again here, right before the drop.
+    - name: Look for the Olympos migration table in olympos
+      ansible.builtin.command:
+        argv: [psql, -d, olympos, -Atc, "select to_regclass('goose_db_version')"]
+        chdir: /
+      become: true
+      become_user: postgres
+      register: olympos_current_goose
+      changed_when: false
+      failed_when: olympos_current_goose.rc != 0 or olympos_current_goose.stdout | trim != ''
+
+    - name: Replace the empty database olympos with olympos_restored
+      ansible.builtin.command:
+        argv: [psql, -v, ON_ERROR_STOP=1, -d, postgres, -c, DROP DATABASE olympos, -c,
+               ALTER DATABASE olympos_restored RENAME TO olympos]
+        chdir: /
+      become: true
+      become_user: postgres
+      changed_when: true
+
+    - name: Record the restored copy
+      ansible.builtin.copy:
+        content: >-
+          {{ {'run_id': olympos_restore_manifest.run_id,
+              'finished_at': olympos_restore_manifest.finished_at,
+              'blob': olympos_restore_manifest.blob.path,
+              'sha256': olympos_restore_manifest.blob.sha256,
+              'destination': olympos_restore_manifest.destination | default(None),
+              'group': (olympos_restore_manifest.group | default({}, true)).name | default(None),
+              'source': olympos_restore_source | default(''),
+              'olympos_version': olympos_version} | to_nice_json }}
+        dest: "{{ olympos_restore_marker }}"
+        owner: root
+        group: root
+        mode: "0644"
+  rescue:
+    - name: Drop the incomplete olympos_restored
+      ansible.builtin.command:
+        argv: [dropdb, --if-exists, olympos_restored]
+        chdir: /
+      become: true
+      become_user: postgres
+      changed_when: true
+      failed_when: false
+
+    - name: Stop after the failed restore
+      ansible.builtin.fail:
+        msg: >-
+          Restoring run {{ olympos_restore_manifest.run_id }} failed and nothing was replaced (olympos is still the
+          empty database). {{ ansible_failed_task.name }}:
+          {{ (ansible_failed_result.stderr | default('') | trim) or (ansible_failed_result.msg | default('no output')) }}
+  always:
+    - name: Remove the dump from the VM
+      ansible.builtin.file:
+        path: "{{ olympos_restore_vm_dump }}"
+        state: absent

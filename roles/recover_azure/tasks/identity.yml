@@ -1,0 +1,172 @@
+---
+# The server's own identity, as the lost server had it:
+#   olympos_azure_vm true:  the user-assigned managed identity. A new VM does not have it yet; assign.yml
+#                           gives it to the VM once every check of recover.yml has passed.
+#   olympos_azure_vm false: the service principal; the certificate in olympos_sp_cert_path must already be
+#                           one of its credentials.
+# Then its Key Vault roles are checked (Crypto User on the key, Secrets Officer on the vault). They belong
+# to the identity, not to the VM, so they normally survive; when one is missing the run stops with the command.
+
+- name: Managed identity on the Azure VM
+  when: olympos_azure_vm | bool
+  block:
+    - name: Look up the managed identity
+      ansible.builtin.command:
+        argv: [az, identity, show, --resource-group, "{{ azure_resource_group }}", --name, "{{ azure_identity_name }}",
+               --subscription, "{{ azure_subscription_id }}", --output, json]
+      register: olympos_az_identity_show
+      changed_when: false
+      check_mode: false
+      failed_when: false
+
+    - name: Stop when the managed identity is missing
+      ansible.builtin.fail:
+        msg: >-
+          Could not read the managed identity {{ azure_identity_name }} in resource group {{ azure_resource_group }}
+          (azure_identity_name, azure_resource_group): {{ olympos_az_identity_show.stderr | trim }}. recover.yml never
+          creates an identity: a new one has none of the Key Vault and Graph rights of the lost server.
+      when: olympos_az_identity_show.rc != 0
+
+    - name: Record the managed identity
+      ansible.builtin.set_fact:
+        olympos_identity_client_id: "{{ (olympos_az_identity_show.stdout | from_json).clientId }}"
+        olympos_server_principal_id: "{{ (olympos_az_identity_show.stdout | from_json).principalId }}"
+        olympos_identity_id: "{{ (olympos_az_identity_show.stdout | from_json).id }}"
+
+    - name: Look up the identities of the VM
+      ansible.builtin.command:
+        argv: [az, vm, identity, show, --resource-group, "{{ azure_vm_resource_group }}", --name, "{{ azure_vm_name }}",
+               --subscription, "{{ azure_subscription_id }}", --output, json]
+      register: olympos_az_vm_identity
+      changed_when: false
+      check_mode: false
+      failed_when: false
+
+    - name: Stop when the VM cannot be read
+      ansible.builtin.fail:
+        msg: >-
+          Could not read the VM {{ azure_vm_name }} in resource group {{ azure_vm_resource_group }}
+          (azure_vm_name, azure_vm_resource_group): {{ olympos_az_vm_identity.stderr | trim }}
+      when: olympos_az_vm_identity.rc != 0
+
+- name: Service principal for a VM outside Azure
+  when: not olympos_azure_vm | bool
+  block:
+    - name: Look up the server's app registration
+      ansible.builtin.command:
+        argv: [az, ad, app, list, --display-name, "{{ azure_sp_name }}", --output, json]
+      register: olympos_az_sp_app_list
+      changed_when: false
+      check_mode: false
+
+    - name: Record the matching server app registrations
+      ansible.builtin.set_fact:
+        olympos_sp_app_matches: "{{ olympos_az_sp_app_list.stdout | from_json | selectattr('displayName', 'equalto', azure_sp_name) | list }}"
+
+    - name: Stop unless exactly one server app registration matches
+      ansible.builtin.fail:
+        msg: >-
+          {{ olympos_sp_app_matches | length }} Entra app registrations are named '{{ azure_sp_name }}' (azure_sp_name);
+          recover.yml needs exactly the one the lost server used and never creates one.
+      when: olympos_sp_app_matches | length != 1
+
+    - name: Look up the server's service principal
+      ansible.builtin.command:
+        argv: [az, ad, sp, list, --filter, "appId eq '{{ olympos_sp_app_matches[0].appId }}'", --output, json]
+      register: olympos_az_sp_list
+      changed_when: false
+      check_mode: false
+
+    - name: Stop when the service principal is missing
+      ansible.builtin.fail:
+        msg: >-
+          The app registration {{ azure_sp_name }} ({{ olympos_sp_app_matches[0].appId }}) has no service principal;
+          recover.yml never creates one.
+      when: olympos_az_sp_list.stdout | from_json | length != 1
+
+    - name: Record the service principal
+      ansible.builtin.set_fact:
+        olympos_sp_client_id: "{{ olympos_sp_app_matches[0].appId }}"
+        olympos_server_principal_id: "{{ (olympos_az_sp_list.stdout | from_json)[0].id }}"
+
+    # Reads the PEM (certificate and private key); prints only the thumbprint, in the two spellings Graph uses
+    # for customKeyIdentifier (hex, and base64 of the binary SHA-1).
+    - name: Read the thumbprint of the service principal certificate
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          openssl x509 -in {{ olympos_sp_pem | quote }} -noout -fingerprint -sha1
+          openssl x509 -in {{ olympos_sp_pem | quote }} -outform DER | openssl dgst -sha1 -binary | base64
+        executable: /bin/bash
+      vars:
+        olympos_sp_pem: "{{ olympos_sp_cert_path | expanduser }}"
+      register: olympos_sp_cert_info
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      no_log: true
+
+    - name: Stop when the PEM holds no certificate
+      ansible.builtin.fail:
+        msg: >-
+          Could not read a certificate from olympos_sp_cert_path ({{ olympos_sp_cert_path }}, openssl exit code
+          {{ olympos_sp_cert_info.rc }}); it must be the PEM (certificate and private key) of the lost server.
+      when: olympos_sp_cert_info.rc != 0
+
+    - name: List the certificates of the server's app registration
+      ansible.builtin.command:
+        argv: [az, ad, app, credential, list, --id, "{{ olympos_sp_client_id }}", --cert, --output, json]
+      register: olympos_az_sp_creds
+      changed_when: false
+      check_mode: false
+
+    - name: Stop when the certificate is not a credential of the service principal
+      ansible.builtin.fail:
+        msg: >-
+          The certificate in olympos_sp_cert_path ({{ olympos_sp_cert_path }}) is not a credential of the app
+          registration {{ azure_sp_name }} ({{ olympos_sp_client_id }}), so the server could not sign in. Use the
+          PEM of the lost server, or add this certificate yourself:
+          az ad app credential reset --id {{ olympos_sp_client_id }} --cert @<certificate>.crt --append
+      vars:
+        olympos_thumb_hex: "{{ olympos_sp_cert_info.stdout_lines[0] | regex_replace('^[^=]*=', '') | replace(':', '') | upper | trim }}"
+        olympos_thumbprints: "{{ [olympos_thumb_hex, olympos_thumb_hex | b64encode, olympos_sp_cert_info.stdout_lines[1] | trim] | map('upper') | list }}"
+      when: >-
+        olympos_az_sp_creds.stdout | from_json | map(attribute='customKeyIdentifier') | map('default', '', true)
+        | map('upper') | intersect(olympos_thumbprints) | length == 0
+
+- name: List the server identity's roles on the key and the vault
+  ansible.builtin.command:
+    argv: [az, role, assignment, list, --scope, "{{ item.scope }}", --role, "{{ item.role }}", --include-inherited,
+           --subscription, "{{ azure_subscription_id }}", --output, json]
+  loop:
+    - {role: "{{ olympos_role_crypto_user }}", name: Key Vault Crypto User, scope: "{{ olympos_kv_id }}/keys/{{ olympos_kek_name }}"}
+    - {role: "{{ olympos_role_secrets_officer }}", name: Key Vault Secrets Officer, scope: "{{ olympos_kv_id }}"}
+  loop_control:
+    label: "{{ item.name }}"
+  register: olympos_az_server_roles
+  changed_when: false
+  check_mode: false
+
+- name: Start the list of lacking roles
+  ansible.builtin.set_fact:
+    olympos_lacking_roles: []
+
+- name: Record the Key Vault roles the server identity lacks
+  ansible.builtin.set_fact:
+    olympos_lacking_roles: >-
+      {{ olympos_lacking_roles + ([] if item.stdout | from_json
+         | selectattr('principalId', 'equalto', olympos_server_principal_id) | list | length > 0 else
+         [item.item.name ~ ' (az role assignment create --assignee-object-id ' ~ olympos_server_principal_id
+          ~ ' --assignee-principal-type ServicePrincipal --role ' ~ item.item.role ~ ' --scope ' ~ item.item.scope
+          ~ ' --subscription ' ~ azure_subscription_id ~ ')']) }}
+  loop: "{{ olympos_az_server_roles.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+- name: Stop when the server identity lacks a Key Vault role
+  ansible.builtin.fail:
+    msg: >-
+      The server identity ({{ olympos_server_principal_id }}) lacks {{ olympos_lacking_roles | join(' and ') }}, so the
+      server could not open its keys. recover.yml does not grant roles: give them with the command shown, then run
+      recover.yml again.
+  when: olympos_lacking_roles | length > 0

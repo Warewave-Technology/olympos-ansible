@@ -1,0 +1,763 @@
+{
+ "_comment": [
+  "Cases for tests/run_azure_cases.sh --cases tests/recover_cases.json: the recover_azure and recover_backup",
+  "roles (tests/recover_only.yml) against the fake az. Every case starts with the setup run: the azure role",
+  "(tests/azure_only.yml) builds the world of the lost server. state_edit then changes that world (for example",
+  "a new VM without the identity: ['set', 'vms', 'rg-vms/vm-olympos', 'userAssignedIdentities', []]).",
+  "base_backups are olympos-self copies written to the locations (fake storage accounts or directories):",
+  "R1 and R2 in both group members A and B, R3 (newest) only in B. Placeholders: @TMP@ is the case directory.",
+  "Expectations as in azure_cases.json, plus facts (exact values of facts written by recover_only.yml).",
+  "setup_vars override the case's vars in the setup run (the world keeps its own names).",
+  "state_edit ops: ['delete', key...], ['set', key..., value], ['drop_where', key..., {field: value}]."
+ ],
+ "playbook": "tests/recover_only.yml",
+ "setup": [
+  {
+   "playbook": "tests/azure_only.yml",
+   "expect": {
+    "ok": true
+   }
+  }
+ ],
+ "base_vars": {
+  "azure_subscription_id": "11111111-1111-4111-8111-111111111111",
+  "azure_tenant_id": "22222222-2222-4222-8222-222222222222",
+  "azure_resource_group": "rg-olympos",
+  "azure_location": "westeurope",
+  "azure_key_vault_name": "kv-olympos-test",
+  "azure_identity_name": "id-olympos",
+  "azure_vm_name": "vm-olympos",
+  "azure_vm_resource_group": "rg-vms",
+  "azure_app_name": "olympos",
+  "azure_sp_name": "olympos-server",
+  "olympos_public_url": "https://olympos.example.com",
+  "olympos_admin_object_ids": [
+   "aaaaaaaa-0000-4000-8000-000000000001",
+   "aaaaaaaa-0000-4000-8000-000000000002"
+  ],
+  "olympos_azure_vm": true,
+  "olympos_db_has_data": false,
+  "olympos_azure_retry_delay": 0,
+  "olympos_recover_sources": [
+   {
+    "type": "azure_blob",
+    "account": "stolymposa",
+    "container": "olympos",
+    "prefix": "weu"
+   },
+   {
+    "type": "azure_blob",
+    "account": "stolymposb",
+    "container": "olympos"
+   }
+  ],
+  "olympos_recover_cache_dir": "@TMP@/cache"
+ },
+ "base_state": {
+  "tenant_id": "22222222-2222-4222-8222-222222222222",
+  "default_subscription": "11111111-1111-4111-8111-111111111111",
+  "subscriptions": {
+   "11111111-1111-4111-8111-111111111111": {
+    "name": "olympos-test",
+    "tenantId": "22222222-2222-4222-8222-222222222222"
+   }
+  },
+  "signed_in_user": {
+   "id": "99999999-0000-4000-8000-000000000009",
+   "userPrincipalName": "owner@example.com"
+  },
+  "users": [
+   "99999999-0000-4000-8000-000000000009",
+   "aaaaaaaa-0000-4000-8000-000000000001",
+   "aaaaaaaa-0000-4000-8000-000000000002"
+  ],
+  "resource_groups": {
+   "rg-vms": {
+    "location": "westeurope"
+   }
+  },
+  "vms": {
+   "rg-vms/vm-olympos": {
+    "userAssignedIdentities": []
+   }
+  },
+  "vaults": {},
+  "deleted_vaults": {},
+  "role_assignments": [],
+  "identities": {},
+  "apps": [],
+  "sps": [
+   {
+    "id": "6a000000-0000-4000-8000-000000000006",
+    "appId": "00000003-0000-0000-c000-000000000000",
+    "displayName": "Microsoft Graph",
+    "servicePrincipalType": "Application",
+    "appRoleAssignmentRequired": false,
+    "appRoles": [
+     {
+      "id": "f0000000-0000-4000-8000-0000000000a1",
+      "value": "User.Read.All",
+      "allowedMemberTypes": [
+       "Application"
+      ]
+     },
+     {
+      "id": "f0000000-0000-4000-8000-0000000000a2",
+      "value": "User.ReadBasic.All",
+      "allowedMemberTypes": [
+       "Application"
+      ]
+     }
+    ],
+    "oauth2PermissionScopes": [
+     {
+      "id": "e0000000-0000-4000-8000-0000000000b1",
+      "value": "openid",
+      "type": "User"
+     },
+     {
+      "id": "e0000000-0000-4000-8000-0000000000b2",
+      "value": "profile",
+      "type": "User"
+     },
+     {
+      "id": "e0000000-0000-4000-8000-0000000000b3",
+      "value": "email",
+      "type": "User"
+     },
+     {
+      "id": "e0000000-0000-4000-8000-0000000000b4",
+      "value": "User.Read",
+      "type": "User"
+     }
+    ]
+   }
+  ],
+  "app_role_assignments": [],
+  "grants": [],
+  "deny": []
+ },
+ "locations": {
+  "A": {
+   "account": "stolymposa",
+   "container": "olympos",
+   "prefix": "weu"
+  },
+  "B": {
+   "account": "stolymposb",
+   "container": "olympos",
+   "prefix": ""
+  },
+  "nfs": {
+   "dir": "nfs-copy"
+  }
+ },
+ "base_backups": [
+  {
+   "run_id": "11111111-aaaa-4aaa-8aaa-000000000001",
+   "finished_at": "2026-11-21T03:00:05.123Z",
+   "where": [
+    "A",
+    "B"
+   ]
+  },
+  {
+   "run_id": "22222222-aaaa-4aaa-8aaa-000000000002",
+   "finished_at": "2026-11-22T03:00:04Z",
+   "where": [
+    "A",
+    "B"
+   ]
+  },
+  {
+   "run_id": "33333333-aaaa-4aaa-8aaa-000000000003",
+   "finished_at": "2026-11-23T03:00:06.5Z",
+   "where": [
+    "B"
+   ]
+  }
+ ],
+ "cases": [
+  {
+   "name": "new-azure-vm",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ]
+   ],
+   "expect": {
+    "ok": true,
+    "no_writes_except": [
+     "vm identity assign"
+    ],
+    "log": [
+     "vm identity assign",
+     "storage blob download"
+    ],
+    "facts": {
+     "olympos_restore_run_id": "33333333-aaaa-4aaa-8aaa-000000000003",
+     "olympos_kv_name": "kv-olympos-test",
+     "olympos_tenant_id": "22222222-2222-4222-8222-222222222222"
+    },
+    "checks": [
+     "dump_matches_choice",
+     "world_unchanged",
+     "azure_vm_identity"
+    ]
+   },
+   "then": [
+    {
+     "expect": {
+      "ok": true,
+      "no_writes": true,
+      "output": [
+       "changed=0"
+      ],
+      "facts": {
+       "olympos_restore_run_id": "33333333-aaaa-4aaa-8aaa-000000000003"
+      },
+      "checks": [
+       "dump_matches_choice"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "group-member-unreachable",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ],
+    [
+     "set",
+     "storage_accounts",
+     "stolymposb",
+     "denied",
+     true
+    ]
+   ],
+   "expect": {
+    "ok": true,
+    "no_writes_except": [
+     "vm identity assign"
+    ],
+    "output": [
+     "Could not read azure_blob stolymposb/olympos",
+     "Storage Blob Data Reader"
+    ],
+    "facts": {
+     "olympos_restore_run_id": "22222222-aaaa-4aaa-8aaa-000000000002"
+    },
+    "checks": [
+     "dump_matches_choice"
+    ]
+   }
+  },
+  {
+   "name": "tie-goes-to-first-source",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ]
+   ],
+   "vars": {
+    "olympos_recover_run_id": "22222222-aaaa-4aaa-8aaa-000000000002"
+   },
+   "expect": {
+    "ok": true,
+    "facts": {
+     "olympos_restore_run_id": "22222222-aaaa-4aaa-8aaa-000000000002"
+    },
+    "checks": [
+     "dump_matches_choice"
+    ],
+    "output": [
+     "from azure_blob stolymposa/olympos"
+    ]
+   }
+  },
+  {
+   "name": "pinned-run-in-dir",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ]
+   ],
+   "backups": [
+    {
+     "run_id": "11111111-aaaa-4aaa-8aaa-000000000001",
+     "finished_at": "2026-11-21T03:00:05Z",
+     "where": [
+      "nfs"
+     ]
+    },
+    {
+     "run_id": "22222222-aaaa-4aaa-8aaa-000000000002",
+     "finished_at": "2026-11-22T03:00:05Z",
+     "where": [
+      "nfs"
+     ]
+    }
+   ],
+   "vars": {
+    "olympos_recover_sources": [
+     {
+      "type": "dir",
+      "path": "@TMP@/nfs-copy"
+     }
+    ],
+    "olympos_recover_run_id": "11111111-aaaa-4aaa-8aaa-000000000001"
+   },
+   "expect": {
+    "ok": true,
+    "log_not": [
+     "storage blob"
+    ],
+    "facts": {
+     "olympos_restore_run_id": "11111111-aaaa-4aaa-8aaa-000000000001"
+    },
+    "checks": [
+     "dump_matches_choice"
+    ]
+   }
+  },
+  {
+   "name": "checksum-mismatch",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ]
+   ],
+   "backups": [
+    {
+     "run_id": "11111111-aaaa-4aaa-8aaa-000000000001",
+     "finished_at": "2026-11-21T03:00:05Z",
+     "where": [
+      "A",
+      "B"
+     ]
+    },
+    {
+     "run_id": "22222222-aaaa-4aaa-8aaa-000000000002",
+     "finished_at": "2026-11-22T03:00:05Z",
+     "where": [
+      "A",
+      "B"
+     ],
+     "tamper": [
+      "A"
+     ]
+    }
+   ],
+   "expect": {
+    "ok": false,
+    "output": [
+     "but its manifest says",
+     "Nothing was restored"
+    ]
+   },
+   "then": [
+    {
+     "vars": {
+      "olympos_recover_sources": [
+       {
+        "type": "azure_blob",
+        "account": "stolymposb",
+        "container": "olympos"
+       },
+       {
+        "type": "azure_blob",
+        "account": "stolymposa",
+        "container": "olympos",
+        "prefix": "weu"
+       }
+      ]
+     },
+     "expect": {
+      "ok": true,
+      "facts": {
+       "olympos_restore_run_id": "22222222-aaaa-4aaa-8aaa-000000000002"
+      },
+      "checks": [
+       "dump_matches_choice"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "no-self-copy",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ]
+   ],
+   "backups": [
+    {
+     "run_id": "11111111-aaaa-4aaa-8aaa-000000000001",
+     "finished_at": "2026-11-21T03:00:05Z",
+     "where": [
+      "A"
+     ],
+     "target": "some-cluster-db"
+    }
+   ],
+   "expect": {
+    "ok": false,
+    "output": [
+     "No restorable olympos-self copy",
+     "target.id is 'some-cluster-db'"
+    ]
+   }
+  },
+  {
+   "name": "no-source-readable",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ]
+   ],
+   "vars": {
+    "olympos_recover_sources": [
+     {
+      "type": "azure_blob",
+      "account": "stnowhere",
+      "container": "x"
+     },
+     {
+      "type": "dir",
+      "path": "@TMP@/missing"
+     }
+    ]
+   },
+   "expect": {
+    "ok": false,
+    "output": [
+     "2 source(s) unreadable",
+     "Failed to resolve"
+    ]
+   }
+  },
+  {
+   "name": "kek-missing",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ],
+    [
+     "delete",
+     "vaults",
+     "kv-olympos-test",
+     "keys",
+     "olympos-kek"
+    ]
+   ],
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "log_not": [
+     "storage blob"
+    ],
+    "output": [
+     "Missing: kv-olympos-test/olympos-kek",
+     "never creates keys or secrets"
+    ]
+   }
+  },
+  {
+   "name": "kek-and-hmac-deleted",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ],
+    [
+     "delete",
+     "vaults",
+     "kv-olympos-test",
+     "keys",
+     "olympos-kek"
+    ],
+    [
+     "set",
+     "vaults",
+     "kv-olympos-test",
+     "deleted_keys",
+     "olympos-kek",
+     {}
+    ],
+    [
+     "delete",
+     "vaults",
+     "kv-olympos-test",
+     "secrets",
+     "olympos-hmac"
+    ],
+    [
+     "set",
+     "vaults",
+     "kv-olympos-test",
+     "deleted_secrets",
+     "olympos-hmac",
+     {}
+    ]
+   ],
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "az keyvault key recover --vault-name kv-olympos-test --name olympos-kek --subscription 11111111-1111-4111-8111-111111111111",
+     "az keyvault secret recover --vault-name kv-olympos-test --name olympos-hmac --subscription 11111111-1111-4111-8111-111111111111"
+    ],
+    "output_not": [
+     "Missing:"
+    ]
+   }
+  },
+  {
+   "name": "client-secret-missing",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ],
+    [
+     "delete",
+     "vaults",
+     "kv-olympos-test",
+     "secrets",
+     "olympos-oidc-client-secret"
+    ]
+   ],
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "Missing: kv-olympos-test/olympos-oidc-client-secret",
+     "Rotating the client secret by hand"
+    ]
+   }
+  },
+  {
+   "name": "vault-missing",
+   "vars": {
+    "azure_key_vault_name": "kv-olympos-other"
+   },
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "There is no Key Vault named kv-olympos-other",
+     "never creates a vault"
+    ]
+   },
+   "setup_vars": {
+    "azure_key_vault_name": "kv-olympos-test"
+   }
+  },
+  {
+   "name": "identity-missing",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ],
+    [
+     "delete",
+     "identities",
+     "rg-olympos/id-olympos"
+    ]
+   ],
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "never creates an identity"
+    ]
+   }
+  },
+  {
+   "name": "app-missing",
+   "vars": {
+    "azure_app_name": "olympos-renamed"
+   },
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "No Entra app registration is named olympos-renamed",
+     "never creates a sign-in app"
+    ]
+   },
+   "setup_vars": {
+    "azure_app_name": "olympos"
+   }
+  },
+  {
+   "name": "server-role-missing",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ],
+    [
+     "drop_where",
+     "role_assignments",
+     {
+      "principalType": "ServicePrincipal"
+     }
+    ]
+   ],
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "lacks Key Vault Crypto User",
+     "Key Vault Secrets Officer",
+     "az role assignment create --assignee-object-id"
+    ]
+   }
+  },
+  {
+   "name": "non-azure",
+   "vars": {
+    "olympos_azure_vm": false,
+    "olympos_sp_cert_path": "@CERT_PEM@"
+   },
+   "expect": {
+    "ok": true,
+    "no_writes": true,
+    "log_not": [
+     "vm identity",
+     "identity show"
+    ],
+    "checks": [
+     "dump_matches_choice",
+     "world_unchanged"
+    ]
+   }
+  },
+  {
+   "name": "external-database",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ],
+    [
+     "set",
+     "vaults",
+     "kv-olympos-test",
+     "secrets",
+     "olympos-db-dsn",
+     {
+      "value": "postgres://olympos:fake-dsn-password-123@db.example/olympos",
+      "versions": [
+       "v1"
+      ]
+     }
+    ]
+   ],
+   "vars": {
+    "olympos_database": "external",
+    "olympos_database_dsn_ref": "kv://kv-olympos-test/olympos-db-dsn"
+   },
+   "expect": {
+    "ok": true,
+    "no_writes_except": [
+     "vm identity assign"
+    ],
+    "log": [
+     "--name olympos-db-dsn"
+    ],
+    "log_not": [
+     "storage blob"
+    ],
+    "output_not": [
+     "fake-dsn-password-123"
+    ],
+    "facts": {
+     "olympos_restore_run_id": "",
+     "olympos_kv_name": "kv-olympos-test"
+    }
+   },
+   "setup_vars": {
+    "olympos_database": "local"
+   }
+  },
+  {
+   "name": "external-dsn-missing",
+   "state_edit": [
+    [
+     "set",
+     "vms",
+     "rg-vms/vm-olympos",
+     "userAssignedIdentities",
+     []
+    ]
+   ],
+   "vars": {
+    "olympos_database": "external",
+    "olympos_database_dsn_ref": "kv://kv-olympos-test/olympos-db-dsn"
+   },
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "Missing: kv-olympos-test/olympos-db-dsn"
+    ]
+   },
+   "setup_vars": {
+    "olympos_database": "local"
+   }
+  }
+ ]
+}

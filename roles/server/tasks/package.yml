@@ -3,7 +3,7 @@
 # the file. An older installed version is dumped first: the database is migrated at the next start and an
 # older binary does not run on a migrated schema (docs/install-systemd.md section 6).
 - name: Back up the database before an upgrade
-  when: olympos_installed_older | bool
+  when: olympos_installed_older | bool and olympos_database == 'local'
   block:
     - name: Create the pre-upgrade dump directory
       ansible.builtin.file:
@@ -86,10 +86,13 @@
         dest: "{{ olympos_package_dir }}/{{ olympos_package_name }}"
         mode: "0644"
 
+    # The package recommends the PostgreSQL server and client; postgres.yml has installed exactly what this
+    # VM needs (no server with an external database), so recommendations are not followed.
     - name: Install the package (Debian family)
       ansible.builtin.apt:
         deb: "{{ olympos_package_dir }}/{{ olympos_package_name }}"
         state: present
+        install_recommends: false
       when: olympos_vm_family == 'debian'
 
     # The RPM carries no signature of its own: authenticity was proven on the control node (SHA-256 and
@@ -99,6 +102,7 @@
         name: "{{ olympos_package_dir }}/{{ olympos_package_name }}"
         state: present
         disable_gpg_check: true
+        install_weak_deps: false
       when: olympos_vm_family == 'redhat'
 
     - name: Remove the copied package
