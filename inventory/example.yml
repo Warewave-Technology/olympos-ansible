@@ -6,8 +6,8 @@ all:
       hosts:
         olympos-vm:
           # --- Target VM ---
-          ansible_host: 203.0.113.10        # IP or DNS name of the VM
-          ansible_user: azureuser           # SSH user with sudo rights
+          ansible_host: 203.0.113.10        # IP or DNS name of the VM; leave it out with azure_vm_create: true
+          ansible_user: azureuser           # SSH user with sudo rights (the admin user of a VM the playbook creates)
 
           # --- Release ---
           olympos_version: v0.1.0           # release tag to install; a newer tag than the VM has upgrades it
@@ -39,6 +39,22 @@ all:
           azure_app_name: olympos           # Entra app registration display name (adopted if exactly one exists)
           azure_sp_name: olympos-server     # service principal name, only with olympos_azure_vm: false
           # azure_app_client_id: 00000000-0000-0000-0000-000000000000  # pin the Entra app instead of finding it by name
+
+          # --- Create the VM (optional, README › Create the VM) ---
+          # azure_vm_create: false          # true: create (or adopt) azure_vm_name in the subnet below; remove ansible_host then
+          # Existing subnet (full resource ID), never changed:
+          # azure_vm_subnet_id: /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Network/virtualNetworks/<vnet>/subnets/<subnet>
+          # azure_vm_image: resf:rockylinux-x86_64:9-base:latest  # marketplace URN (terms accepted by you) or image resource ID
+          # azure_vm_plan: {name: 9-base, product: rockylinux-x86_64, publisher: resf}  # only for an image resource ID with a plan
+          # azure_vm_ssh_public_key_path: ~/.ssh/id_ed25519.pub  # public key of ansible_user on this machine
+          # azure_vm_size: Standard_D2s_v5  # VM size (its CPU architecture must match the image)
+          # azure_vm_os_disk_size_gb: 64    # OS disk, which also holds PostgreSQL
+          # azure_vm_os_disk_sku: Premium_LRS
+          # azure_vm_security_type: TrustedLaunch  # Standard for an image without Trusted Launch
+          # azure_vm_zone: ""               # availability zone, e.g. "1"
+          # azure_vm_private_ip: ""         # fixed private IP in the subnet (default: Azure picks one)
+          # azure_vm_tags: {}               # tags of the new VM, e.g. {owner: platform}
+          # azure_vm_dns_wait: true         # pause until the DNS names point at the VM's private IP
 
           # --- Optional config ---
           # olympos_slack_bot_token_ref: kv://kv-olympos/olympos-slack-bot-token  # slack.botTokenRef (kv://<vault>/<secret>)

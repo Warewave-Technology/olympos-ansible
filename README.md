@@ -3,7 +3,8 @@
 Installs an Olympos server (systemd package) on one VM, together with the Azure resources it needs: Key Vault,
 KEK and HMAC key, a server identity, the Entra app registration and the admin assignments. Give it a release
 tag, the VM's address and the admins' Entra object IDs; it ends with a server that answers `/readyz`. Running
-it again with a newer tag upgrades. When the VM is lost, `recover.yml` rebuilds the server on a new one from the
+it again with a newer tag upgrades. It can also create the Azure VM itself, in a subnet you give it, so one run
+goes from nothing to `/readyz` ([Create the VM](#create-the-vm)). When the VM is lost, `recover.yml` rebuilds the server on a new one from the
 existing Azure objects and the latest Olympos self backup ([Recover a lost server](#recover-a-lost-server)). See
 [DESIGN.md](DESIGN.md) for the decisions behind it.
 
@@ -29,6 +30,9 @@ Azure rights of the signed-in account:
 - Contributor (or Owner) on `azure_resource_group`.
 - On `azure_vm_resource_group` (the VM's group; `azure_resource_group` when unset): write on the VM, for
   `az vm identity assign`, plus *Managed Identity Operator* on the identity (or Contributor on its group).
+- With `azure_vm_create`: *Virtual Machine Contributor* (or Contributor) on `azure_vm_resource_group`, and
+  `Microsoft.Network/virtualNetworks/subnets/join/action` on the subnet (*Network Contributor* on it, for
+  example). Reading the image terms needs only read access to the subscription.
 - *User Access Administrator* or *Owner* for the role assignments.
 - Rights to create app registrations.
 - For the Microsoft Graph app role assignment (`User.ReadBasic.All` for the server identity): *Privileged Role
@@ -37,7 +41,9 @@ Azure rights of the signed-in account:
   fails for lack of rights, the run continues and prints the exact command for an administrator to run.
 
 Target VM: SSH access with a sudo-capable user and Python. Supported: Ubuntu 22.04/24.04, Debian 12,
-Rocky/Alma 9. The playbook does not create the VM, DNS records or firewall rules.
+Rocky/Alma 9. When firewalld runs on the VM, the server role opens the UI port and 8443 in it; nothing else on
+the host firewall is touched. The playbook creates the VM only with `azure_vm_create`, and never DNS records,
+NSG rules, VNets or subnets.
 
 ## Run
 
@@ -60,20 +66,81 @@ ansible-playbook -i inventory/<name>.yml site.yml --check --diff --tags azure
 
 This is the safe dry run: it shows what the Azure part would create or change, and changes nothing. A full
 `--check` is not supported (the release downloads are skipped in check mode, so the later plays have nothing
-to work with).
+to work with). With `azure_vm_create`, the dry run needs the VM to exist already and its host key to be known
+(see [Create the VM](#create-the-vm)); otherwise it says what it would create and stops there.
 
-`site.yml` has three plays:
+`site.yml` has four plays:
+
+0. Only with `azure_vm_create: true`: create or adopt the Azure VM and point the run at its private IP
+   ([Create the VM](#create-the-vm)). Without it, this play does nothing.
 
 1. Read-only facts from the VM: architecture, OS family, installed Olympos version, and whether an Olympos
    database with data already exists. If PostgreSQL is installed but cannot be queried (for example the
    service is stopped), the run stops instead of assuming there is no data: start PostgreSQL and run again.
 2. On the control node: download and verify the release (checksums and `cosign verify-blob`), then the Azure
    resources.
-3. On the VM: PostgreSQL, the package, `/etc/olympos/config.yaml`, TLS files, service.
+3. On the VM: PostgreSQL, the package, `/etc/olympos/config.yaml`, TLS files, the firewalld ports (when
+   firewalld runs), service.
 
-Play 1 lives in `facts.yml`, which `recover.yml` uses too.
+Play 0 lives in `vm.yml` and play 1 in `facts.yml`; `recover.yml` uses both.
 
 `make lint` runs `ansible-lint` and a syntax check.
+
+## Create the VM
+
+With `azure_vm_create: true` the playbook creates the Azure VM before anything else (play 0, `vm.yml`). Without
+it, nothing changes: the VM is yours and `ansible_host` comes from the inventory.
+
+What you provide, and what the playbook never creates or changes:
+
+- the subnet (`azure_vm_subnet_id`, its full resource ID), with its NSG (agents connect to 8443; you reach the UI
+  on `olympos_ui_port`) and an outbound path to the internet: a NAT gateway or a firewall route. The VM gets no
+  public IP;
+- the image (`azure_vm_image`): a marketplace URN (`publisher:offer:sku:version`) or an image resource ID. If the
+  image has a plan, accept its terms yourself first; the playbook only checks and prints
+  `az vm image terms accept --urn ...` when they are not accepted. For an image resource ID made from a marketplace
+  image with a plan, set `azure_vm_plan`;
+- the SSH public key (`azure_vm_ssh_public_key_path`) for `ansible_user`, the VM's admin user;
+- the DNS records of `olympos_public_url` and `olympos_gateway_url`;
+- a way from this machine to the VM's private IP (VPN, peering).
+
+Leave `ansible_host` out of the inventory: the run sets it to the VM's private IP, and stops if the inventory has
+another value. Then run `site.yml` as usual. Play 0:
+
+1. Checks the subnet (it exists, and its VNet is in `azure_location`), the key file and, for a new VM, the image
+   and its terms. A stop here changes nothing.
+2. Creates the VM when there is none named `azure_vm_name` in `azure_vm_resource_group` (and that group when it
+   is missing): `az vm create` in the subnet with `--public-ip-address ""` and `--nsg ""`, size `azure_vm_size`
+   (default `Standard_D2s_v5`), a `azure_vm_os_disk_size_gb` GB `azure_vm_os_disk_sku` OS disk (default 64 GB
+   `Premium_LRS`), `azure_vm_security_type` (default `TrustedLaunch`; `Standard` for an image without Trusted
+   Launch). PostgreSQL lives on the OS disk. The managed identity is assigned by play 2, as for a VM made by hand.
+   An existing VM is adopted as it is and never changed; the run stops if it is in another subnet, has a public
+   IP, or is not running (it prints `az vm start ...`).
+3. Trusts the VM's SSH host key without a first-use prompt: it is read through Azure (`az vm run-command` runs
+   `cat /etc/ssh/ssh_host_ed25519_key.pub` on the VM) and written to `.cache/known_hosts` in this folder. SSH then
+   reads that file and your own `~/.ssh/known_hosts`, which the playbook never writes. When one of the two
+   already has the key, the run command is not used. (Its first use on a VM adds the RunCommandLinux extension
+   to it: the one addition the playbook makes to an existing VM.)
+4. Waits for SSH, then checks from the VM that the PostgreSQL repository and the Key Vault answer over HTTPS. If
+   not, it stops before installing anything and points at the subnet's outbound path.
+5. Waits for DNS. When the names of `olympos_public_url` and `olympos_gateway_url` already resolve to the VM's
+   private IP on this machine, it goes on. Otherwise it prints the IP and the names and waits:
+
+   ```text
+   The VM vm-olympos has the private IP 10.20.0.4. Point these DNS names at it:
+     olympos.example.com -> 10.20.0.4   (now: does not resolve)
+   Press Enter when the records are in place (Ctrl+C, then A, stops the run):
+   ```
+
+   Create the records, press Enter, and the run continues with the other plays. If a name still points
+   elsewhere, the run stops; run it again, it adopts the VM and goes on from there. Names are resolved with the
+   system resolver, so a VPN's DNS settings apply. If the records are not visible from this machine, set
+   `azure_vm_dns_wait: false`.
+
+A second run with the VM in place, its key known and DNS right creates nothing and does not wait.
+
+Deleting the VM is up to you; its OS disk (with the Olympos database) is kept when the VM is deleted, as `az vm
+create` sets it by default.
 
 ## Tests
 
@@ -81,9 +148,10 @@ None of them talks to Azure: `az` is the fake in `tests/fake_az`, which keeps it
 scripts refuse to run when `az` on `PATH` is anything else.
 
 ```sh
-python3 -m unittest tests/test_filters.py                         # filters (asset names, backup choice)
+python3 -m unittest tests/test_filters.py                         # filters (asset names, backup choice, DNS)
 tests/run_azure_cases.sh                                           # the azure role, ~20 cases
 tests/run_azure_cases.sh --cases tests/recover_cases.json          # recover_azure and recover_backup
+tests/run_azure_cases.sh --cases tests/vm_cases.json               # vm.yml (create or adopt the VM)
 tests/run_e2e.sh                                                   # site.yml on Ubuntu and Rocky containers
 tests/run_recover_e2e.sh                                           # recover.yml on Ubuntu and Rocky containers
 ```
@@ -103,14 +171,17 @@ downgrades).
 
 `recover.yml` rebuilds the Olympos server on a new VM when the old one is lost. Use the inventory of the lost
 server and change only `ansible_host` to the new VM's address (and `azure_vm_name` / `azure_vm_resource_group`
-if the new Azure VM has another name). Keep `olympos_version` at the version the lost server ran, or newer: the
+if the new Azure VM has another name). With `azure_vm_create: true`, `recover.yml` creates the new VM the same
+way as `site.yml` ([Create the VM](#create-the-vm)): change `azure_vm_name` if the lost VM still exists under its
+name (otherwise it is adopted, and refused because it holds data). Keep `olympos_version` at the version the lost server ran, or newer: the
 server migrates an older database at start, and refuses one from a newer version.
 
 The Azure objects of the lost server are adopted as they are: the Key Vault, `olympos-kek`, `olympos-hmac`,
 `olympos-oidc-client-secret`, the Entra app, the managed identity or service principal and its Key Vault roles.
 Nothing there is created, rotated or changed. The one exception: on an Azure VM, the existing managed identity
 is assigned to the new VM (`az vm identity assign`), after every other check has passed. If something is missing
-the run stops before the VM is touched, and for a deleted but recoverable key or secret it prints the
+the run stops before the VM is touched (with `azure_vm_create`, the new VM itself is created first and stays;
+the next run adopts it), and for a deleted but recoverable key or secret it prints the
 `az keyvault ... recover` command. The same Key Vault is mandatory: every secret in the Olympos database is
 sealed with its KEK.
 
@@ -144,7 +215,8 @@ Two cases, chosen by `olympos_database`:
 Then:
 
 1. Create the new VM (a supported OS, see Prerequisites) and point the DNS names of `olympos_public_url` and
-   `olympos_gateway_url` at it.
+   `olympos_gateway_url` at it. With `azure_vm_create`, skip this step: the run creates the VM and waits for
+   the DNS records.
 2. Change the inventory as above.
 3. Run it:
 
