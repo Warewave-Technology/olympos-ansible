@@ -147,15 +147,15 @@
 
 ## Review Focus
 
-1. Inventory still has `ansible_host` from the hand-made setup, `azure_vm_create: true`, the value differs from the VM's IP: stop before any write (Task 2 case `ansible-host-set`).
-2. Existing VM deallocated: stop with `az vm start ...`, nothing written (Task 2 case `vm-stopped`).
-3. `azure_vm_subnet_id` in other letter case than ARM returns: adopted, not refused (Task 2 case `subnet-id-case`).
-4. A run without a terminal (CI, `ansible-playbook < /dev/null`) while DNS is not ready: does not hang, stops naming the host names and the IP (Task 2 case `dns-wrong`, runner uses `stdin=DEVNULL`).
-5. Fresh checkout (empty `.cache`) against an existing VM whose key is already in `~/.ssh/known_hosts`: no run command (Task 2 case `adopt-user-known-host`).
+1. Inventory still has `ansible_host` from the hand-made setup, `azure_vm_create: true`, the value differs from the VM's IP: stop before any write (Task V2 case `ansible-host-set`).
+2. Existing VM deallocated: stop with `az vm start ...`, nothing written (Task V2 case `vm-stopped`).
+3. `azure_vm_subnet_id` in other letter case than ARM returns: adopted, not refused (Task V2 case `subnet-id-case`).
+4. A run without a terminal (CI, `ansible-playbook < /dev/null`) while DNS is not ready: does not hang, stops naming the host names and the IP (Task V2 case `dns-wrong`, runner uses `stdin=DEVNULL`).
+5. Fresh checkout (empty `.cache`) against an existing VM whose key is already in `~/.ssh/known_hosts`: no run command (Task V2 case `adopt-user-known-host`).
 
 ---
 
-### Task 1: Resolver filter
+### Task V1: Resolver filter
 
 **Files:**
 - Modify: `filter_plugins/olympos.py`, `tests/test_filters.py`
@@ -167,7 +167,7 @@
 - [ ] Run `python3 -m unittest tests/test_filters.py`: FAIL; implement; PASS.
 - [ ] Commit `Filter: resolve a host name with the system resolver`.
 
-### Task 2: Fake az for VMs, VM cases (red)
+### Task V2: Fake az for VMs, VM cases (red)
 
 **Files:**
 - Modify: `tests/fake_az/az`, `tests/azure_cases.py`
@@ -191,14 +191,14 @@
 - [ ] Run `tests/run_azure_cases.sh --cases tests/vm_cases.json`: every case FAILs (no `vm.yml` yet); existing suites still PASS.
 - [ ] Commit `VM tests: fake az for VMs and networks, cases (red)`.
 
-### Task 3: vm role and play (green)
+### Task V3: vm role and play (green)
 
 **Files:**
 - Create: `vm.yml`, `roles/vm/defaults/main.yml`, `roles/vm/tasks/{main,create,hostkey,connect,dns}.yml`
 - Modify: `site.yml`, `recover.yml`, `Makefile`
 
 **Interfaces:**
-- Consumes: Task 1 filter, Task 2 fake commands and test-only variables.
+- Consumes: Task V1 filter, Task V2 fake commands and test-only variables.
 - Produces: on the inventory host, facts `ansible_host`, `olympos_vm_private_ip`, `ansible_ssh_common_args` (inventory value + ` -o UserKnownHostsFile="<olympos_known_hosts_file> <olympos_user_known_hosts_file>"`). Defaults `olympos_known_hosts_file: "{{ playbook_dir }}/.cache/known_hosts"`, `olympos_user_known_hosts_file: ~/.ssh/known_hosts`, `olympos_vm_outbound_urls: [https://download.postgresql.org/pub/repos/, "https://{{ azure_key_vault_name }}.vault.azure.net/"]`.
 
 - [ ] `main.yml` order: required variables; `olympos_azure_vm` true; image is a URN (`^[^:/]+:[^:/]+:[^:/]+:[^:/]+$`) or starts with `/`; SSH key file exists; subnet and VNet exist, VNet location == `azure_location`; terms (URN with plan); `vm show`; existing VM: NIC subnet, no public IP, `VM running`; inventory `ansible_host` check; check mode stop; then `create.yml` (group show/create, `vm create`), `hostkey.yml`, `connect.yml` (`wait_for_connection` 600 s; `uri` per outbound URL on the VM, any status > 0 passes), `dns.yml` (names from both URLs, `pause` only when a name is off, second resolution, stop naming the names).
@@ -206,7 +206,7 @@
 - [ ] Run `tests/run_azure_cases.sh --cases tests/vm_cases.json`: all PASS; `tests/run_azure_cases.sh` and `--cases tests/recover_cases.json`: all PASS; `make lint`: clean.
 - [ ] Commit `vm role: create or adopt the Azure VM in the owner's subnet, wait for DNS`.
 
-### Task 4: firewalld on the VM
+### Task V4: firewalld on the VM
 
 **Files:**
 - Create: `roles/server/tasks/firewall.yml`
@@ -217,7 +217,7 @@
 - [ ] Run `tests/run_e2e.sh` (background, long): PASS on Ubuntu and Rocky. If firewalld cannot run in the container, say so and keep the Ubuntu skip as the evidence.
 - [ ] Commit `Server role: open the UI port and 8443 in firewalld when it is active`.
 
-### Task 5: Docs and inventory
+### Task V5: Docs and inventory
 
 **Files:**
 - Modify: `README.md`, `inventory/example.yml`
