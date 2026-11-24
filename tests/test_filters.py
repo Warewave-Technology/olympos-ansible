@@ -139,5 +139,20 @@ class PickBackupTest(unittest.TestCase):
         self.assertEqual(self.problem([]), "not a JSON object")
 
 
+class ResolveTest(unittest.TestCase):
+    def setUp(self):
+        self.f = _load().olympos_resolve
+
+    def test_localhost_resolves_to_loopback(self):
+        self.assertIn("127.0.0.1", self.f("localhost"))
+
+    def test_invalid_name_resolves_to_nothing(self):
+        self.assertEqual(self.f("olympos.test.invalid"), [])
+
+    def test_result_is_sorted_and_unique(self):
+        ips = self.f("localhost")
+        self.assertEqual(ips, sorted(set(ips)))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,9 @@
 """Filters that turn a release tag into the asset names the Olympos release workflow publishes, and that pick
-the olympos-self backup recover.yml restores."""
+the olympos-self backup recover.yml restores, and a resolver for the DNS wait of vm.yml."""
 from __future__ import annotations
 
 import re
+import socket
 
 _DEB_ARCH = {"amd64": "amd64", "arm64": "arm64"}
 _RPM_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
@@ -85,6 +86,16 @@ def olympos_pick_backup(candidates, run_id=""):
     return usable[0]
 
 
+def olympos_resolve(name):
+    """Addresses a host name resolves to on the control node, sorted; [] when it does not resolve. Uses the system
+    resolver (getaddrinfo), so the macOS resolver configuration of a VPN (split DNS) applies, unlike dig."""
+    try:
+        infos = socket.getaddrinfo(name, None, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError):
+        return []
+    return sorted({info[4][0] for info in infos})
+
+
 class FilterModule:
     def filters(self):
         return {
@@ -93,4 +104,5 @@ class FilterModule:
             "olympos_pg_major": olympos_pg_major,
             "olympos_self_copy_problem": olympos_self_copy_problem,
             "olympos_pick_backup": olympos_pick_backup,
+            "olympos_resolve": olympos_resolve,
         }
