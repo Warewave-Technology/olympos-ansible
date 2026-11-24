@@ -119,3 +119,109 @@
 - [ ] Downgrade: run with `v0.1.0-rc.4` again; assert failure `downgrades are not supported` and version still `0.1.0-1`.
 - [ ] Idempotency: run `v0.1.0` again; assert `changed=0` in the recap.
 - [ ] Clean up containers and images (only `olympos-ans-*` names). Expected: script exits 0.
+
+---
+---
+
+# VM provisioning Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** With `azure_vm_create: true`, `site.yml` and `recover.yml` create (or adopt) the Azure VM in the owner's subnet, wait for the owner's DNS records, and go on to `/readyz` in the same run.
+
+**Architecture:** A new play `vm.yml` (role `vm`, `az` tasks delegated to localhost, tagged `always`) is imported first by both playbooks. It sets `ansible_host` to the VM's private IP, puts the VM's host key (read through Azure) into `.cache/known_hosts`, waits for SSH, checks outbound HTTPS from the VM and pauses until DNS points at the IP. The server role opens firewalld ports when firewalld is active.
+
+**Tech Stack:** as above; tests reuse the fake `az` and `tests/azure_cases.py`.
+
+**Spec:** `DESIGN.md` › VM provisioning.
+
+## Global Constraints
+
+- Never touch real Azure in tests: only the fake `az` (`FAKE_AZ_MARKER` guard). No `az login`/`logout`/`account set`; `--subscription {{ azure_subscription_id }}` on every `az` call that takes it.
+- `az vm create` always passes `--public-ip-address ""` and `--nsg ""`, never `--accept-term`, never `--assign-identity`.
+- An existing VM is never changed (no `az vm update`, `start`, `resize`, `delete`); the only addition allowed is the RunCommandLinux extension through `az vm run-command invoke`, and only when its host key is in neither known_hosts file.
+- The owner's `~/.ssh/known_hosts` is only read (`ssh-keygen -F`); tests point it at a temp file (`olympos_user_known_hosts_file`).
+- Resource IDs are compared in lower case.
+- Failure messages in English, naming the variable or the command to run.
+- Defaults: `azure_vm_size: Standard_D2s_v5`, `azure_vm_os_disk_size_gb: 64`, `azure_vm_os_disk_sku: Premium_LRS`, `azure_vm_security_type: TrustedLaunch`, `azure_vm_dns_wait: true`, `azure_vm_create: false`.
+
+## Review Focus
+
+1. Inventory still has `ansible_host` from the hand-made setup, `azure_vm_create: true`, the value differs from the VM's IP: stop before any write (Task 2 case `ansible-host-set`).
+2. Existing VM deallocated: stop with `az vm start ...`, nothing written (Task 2 case `vm-stopped`).
+3. `azure_vm_subnet_id` in other letter case than ARM returns: adopted, not refused (Task 2 case `subnet-id-case`).
+4. A run without a terminal (CI, `ansible-playbook < /dev/null`) while DNS is not ready: does not hang, stops naming the host names and the IP (Task 2 case `dns-wrong`, runner uses `stdin=DEVNULL`).
+5. Fresh checkout (empty `.cache`) against an existing VM whose key is already in `~/.ssh/known_hosts`: no run command (Task 2 case `adopt-user-known-host`).
+
+---
+
+### Task 1: Resolver filter
+
+**Files:**
+- Modify: `filter_plugins/olympos.py`, `tests/test_filters.py`
+
+**Interfaces:**
+- Produces: filter `olympos_resolve(name: str) -> list[str]` (sorted, unique IPv4 and IPv6 addresses from `socket.getaddrinfo`; `[]` when the name does not resolve).
+
+- [ ] Tests: `olympos_resolve('localhost')` contains `'127.0.0.1'`; `olympos_resolve('olympos.test.invalid') == []`; result is sorted and unique.
+- [ ] Run `python3 -m unittest tests/test_filters.py`: FAIL; implement; PASS.
+- [ ] Commit `Filter: resolve a host name with the system resolver`.
+
+### Task 2: Fake az for VMs, VM cases (red)
+
+**Files:**
+- Modify: `tests/fake_az/az`, `tests/azure_cases.py`
+- Create: `tests/vm_cases.json`, `tests/vm_only.yml`, `tests/inventory/vm_local.yml`
+
+**Interfaces:**
+- Fake `az` commands (all take `--subscription`):
+  - `vm show -g -n --show-details` → `{id, location, powerState, privateIps, publicIps, networkProfile.networkInterfaces[0].id}`; missing → `(ResourceNotFound)` exit 3.
+  - `network nic show --ids` → `{ipConfigurations: [{subnet: {id}, privateIPAddress}]}`.
+  - `network vnet subnet show --ids` / `network vnet show --ids` → subnet / VNet (`location`); missing → `(NotFound)` / `(ResourceNotFound)` exit 3.
+  - `vm image show --urn` → `{plan: null | {name, product, publisher}}`; `vm image terms show --urn` → `{accepted: bool}`.
+  - `vm create` (options of DESIGN; requires `--public-ip-address ""`, `--nsg ""`, `--subnet` of a known subnet in the VM's location, a readable `--ssh-key-values` file; rejects `--accept-term`, `--assign-identity`) → `{privateIpAddress, publicIpAddress: "", powerState: "VM running", id}`; stores the VM with a generated private IP in the subnet and a generated `ssh-ed25519` host key.
+  - `vm run-command invoke -g -n --command-id RunShellScript --scripts` → `{value: [{code: "ProvisioningState/succeeded", message: "Enable succeeded: \n[stdout]\n<hostKey> root@<name>\n\n[stderr]\n"}]}`; marks `runCommandExtension: true` on the VM.
+  - State keys: `vnets`, `subnets`, `images`, `accepted_terms`; VMs keep their existing `userAssignedIdentities`.
+- `azure_cases.py`: doc key `inventory` (passed as `-i`), `stdin=subprocess.DEVNULL` for every run, `("vm", "create")` and `("vm", "run-command", "invoke")` in `WRITE_COMMANDS`, checks `vm_created`, `vm_adopted`, `known_host_written`.
+- `tests/vm_only.yml`: `import_playbook: ../vm.yml`, then a play on `olympos` writing `ansible_host`, `ansible_ssh_common_args`, `olympos_vm_private_ip` to `azure_only_facts_file`.
+- `tests/inventory/vm_local.yml`: group `olympos`, host `olympos-vm`, `ansible_connection: local`, `ansible_python_interpreter: "{{ ansible_playbook_python }}"`.
+- Test-only variables: `olympos_dns_answers` (dict name → list of IPs, replaces the resolver), `olympos_vm_outbound_urls: []`, `olympos_known_hosts_file` / `olympos_user_known_hosts_file` under `@TMP@`.
+
+- [ ] Cases in `tests/vm_cases.json`: `fresh` (then: re-run `no_writes`, `changed=0`; then `--check` `no_writes`), `adopt-existing`, `adopt-user-known-host`, `subnet-id-case`, `wrong-subnet`, `public-ip`, `vm-stopped`, `subnet-missing`, `subnet-other-region`, `terms-not-accepted` (output has `az vm image terms accept --urn`), `image-not-urn-or-id`, `dns-wrong` (names and IP in output), `dns-wait-off`, `ansible-host-set`, `not-azure-vm`, `missing-var` (`azure_vm_subnet_id`), `check-mode-missing-vm` (no writes, stops), `create-off` (no `az vm` call at all, `ansible_host` untouched).
+- [ ] Run `tests/run_azure_cases.sh --cases tests/vm_cases.json`: every case FAILs (no `vm.yml` yet); existing suites still PASS.
+- [ ] Commit `VM tests: fake az for VMs and networks, cases (red)`.
+
+### Task 3: vm role and play (green)
+
+**Files:**
+- Create: `vm.yml`, `roles/vm/defaults/main.yml`, `roles/vm/tasks/{main,create,hostkey,connect,dns}.yml`
+- Modify: `site.yml`, `recover.yml`, `Makefile`
+
+**Interfaces:**
+- Consumes: Task 1 filter, Task 2 fake commands and test-only variables.
+- Produces: on the inventory host, facts `ansible_host`, `olympos_vm_private_ip`, `ansible_ssh_common_args` (inventory value + ` -o UserKnownHostsFile="<olympos_known_hosts_file> <olympos_user_known_hosts_file>"`). Defaults `olympos_known_hosts_file: "{{ playbook_dir }}/.cache/known_hosts"`, `olympos_user_known_hosts_file: ~/.ssh/known_hosts`, `olympos_vm_outbound_urls: [https://download.postgresql.org/pub/repos/, "https://{{ azure_key_vault_name }}.vault.azure.net/"]`.
+
+- [ ] `main.yml` order: required variables; `olympos_azure_vm` true; image is a URN (`^[^:/]+:[^:/]+:[^:/]+:[^:/]+$`) or starts with `/`; SSH key file exists; subnet and VNet exist, VNet location == `azure_location`; terms (URN with plan); `vm show`; existing VM: NIC subnet, no public IP, `VM running`; inventory `ansible_host` check; check mode stop; then `create.yml` (group show/create, `vm create`), `hostkey.yml`, `connect.yml` (`wait_for_connection` 600 s; `uri` per outbound URL on the VM, any status > 0 passes), `dns.yml` (names from both URLs, `pause` only when a name is off, second resolution, stop naming the names).
+- [ ] `vm.yml`: `hosts: olympos`, `gather_facts: false`, `tags: [always]`, role `vm` with `when: azure_vm_create | bool`. Import it first in `site.yml` and `recover.yml`; add its syntax check to `make lint`.
+- [ ] Run `tests/run_azure_cases.sh --cases tests/vm_cases.json`: all PASS; `tests/run_azure_cases.sh` and `--cases tests/recover_cases.json`: all PASS; `make lint`: clean.
+- [ ] Commit `vm role: create or adopt the Azure VM in the owner's subnet, wait for DNS`.
+
+### Task 4: firewalld on the VM
+
+**Files:**
+- Create: `roles/server/tasks/firewall.yml`
+- Modify: `roles/server/tasks/main.yml` (import before `service.yml`), `tests/containers/rocky/Dockerfile` (`firewalld`, enabled), `tests/run_e2e.sh` (assert)
+
+- [ ] e2e assertion on Rocky after run 2: `firewall-cmd --list-ports` contains `443/tcp` and `8443/tcp`; run 5 still `changed=0`.
+- [ ] Implement: `systemctl is-active firewalld` (read-only); when `active`, `ansible.posix.firewalld` `port: <p>/tcp`, `permanent: true`, `immediate: true`, `state: enabled` for `olympos_ui_port` and 8443.
+- [ ] Run `tests/run_e2e.sh` (background, long): PASS on Ubuntu and Rocky. If firewalld cannot run in the container, say so and keep the Ubuntu skip as the evidence.
+- [ ] Commit `Server role: open the UI port and 8443 in firewalld when it is active`.
+
+### Task 5: Docs and inventory
+
+**Files:**
+- Modify: `README.md`, `inventory/example.yml`
+
+- [ ] README: a "Create the VM" section (what is created, what is the owner's: subnet, NSG, NAT, DNS, image terms; the pause; known_hosts; adopt rules and stops; check mode), Prerequisites (Azure rights: VM Contributor on the VM group, Network Contributor or `subnets/join/action` on the subnet), recover note (`azure_vm_name` for the new VM), Tests list with the new command, the firewalld line, remove "does not create the VM".
+- [ ] `inventory/example.yml`: a `--- VM (optional) ---` block with every new variable commented.
+- [ ] Run `make lint` and all three fake suites again: PASS. Commit `README: creating the VM`.

@@ -71,7 +71,8 @@ server that answers `/readyz`. Running it again with a newer tag upgrades.
 
 - Backup storage (`backup-storage.bicep`), destinations, Slack channels and routes: done in the UI later.
   (The Slack bot token reference and the dead man's switch URL are config keys and are covered above.)
-- NSG / firewall rules, DNS records, creating the VM itself.
+- NSG rules, DNS records, the VNet and subnet (firewalld on the VM: see *VM provisioning*). Creating the VM itself was added later, opt-in
+  (below, *VM provisioning*).
 - Agents in clusters.
 - Key Vault private endpoint.
 - External PostgreSQL (Azure Database for PostgreSQL) for `site.yml`: it installs with the local database only.
@@ -147,6 +148,157 @@ a VM the answer to a lost server is a playbook that rebuilds it. `recover.yml`:
 - Tests: `tests/recover_cases.json` (fake az, storage included, through `tests/run_azure_cases.sh --cases`)
   and `tests/run_recover_e2e.sh` (old VM, refused run, restore on a new VM, idempotent re-run, external
   database; Ubuntu and Rocky containers).
+
+## VM provisioning (added later)
+
+Until now the owner created the VM by hand and put its address in `ansible_host`. The owner wants one run to go
+from nothing to a server answering `/readyz`, the VM included. Azure only (the existing roles assume it).
+
+### What the owner decided
+
+- **Private only.** No public IP. The owner gives an existing subnet (`azure_vm_subnet_id`, a full resource ID);
+  the VM's NIC goes into it with a private IP. The owner manages the network: VNet, subnet and NSG are never
+  created or changed (the owner's NSG already allows 8443 from everywhere). The NIC gets no NSG of its own.
+- **Pause for DNS.** Once the VM exists, the run prints its private IP and waits. The owner creates the DNS
+  records and tells Ansible to continue (an interactive `pause`).
+- **Image from the inventory.** `azure_vm_image` is the Rocky 9 image whose terms the owner already accepted
+  (marketplace URN `publisher:offer:sku:version` or an image resource ID). The playbook never accepts terms.
+- **SSH key from the inventory**: `azure_vm_ssh_public_key_path`, a public key file on the control node. The
+  admin user is `ansible_user`.
+- **Approach 1** (below): `az` tasks in a new role, consistent with the rest.
+- **`recover.yml` creates its new VM the same way** (same play, same variables). For a new VM next to a lost one
+  that still exists, change `azure_vm_name`.
+- **Outbound through the owner's NAT gateway** on the subnet; no proxy.
+- **Trusted Launch**: the owner's image supports it; `azure_vm_security_type` defaults to `TrustedLaunch`.
+- **firewalld**: when it is active on the VM, the server role opens the UI port and 8443 (on every VM, created
+  or not; this was a non-goal while the VMs were made by hand).
+
+### Approaches
+
+1. **A `vm` role of `az` tasks with explicit lookups, in its own play before `facts.yml` (chosen).** Same
+   style, same fake-`az` tests as the azure role. Cost: hand-written idempotency checks.
+2. Bicep/ARM (`az deployment group create`). Declarative, but every run re-applies the template to an existing
+   VM, against "never change an existing VM", and a second mechanism in the repo.
+3. `azure.azcollection`: ruled out by the constraints (SDK dependencies).
+
+### Goals
+
+- Opt-in: `azure_vm_create: true`. Without it nothing changes: `ansible_host` from the inventory, as today.
+  It requires `olympos_azure_vm: true`.
+- A new play, `vm.yml`, imported by `site.yml` and `recover.yml` before `facts.yml`. It runs per VM host with
+  its tasks delegated to localhost (like play 2), tagged `always` (every later play needs the address), and
+  sets `ansible_host` on the inventory host to the VM's private IP. No `add_host`: the host and its variables
+  are already in the inventory.
+- **Create when missing, verify when present, never change.** `az vm show --show-details` on
+  `azure_vm_resource_group`/`azure_vm_name`:
+  - missing: `az vm create` with `--subnet <azure_vm_subnet_id> --public-ip-address "" --nsg ""`, image, size,
+    admin user, SSH key (`--authentication-type ssh`), OS disk size and SKU, `--location azure_location`,
+    `--security-type azure_vm_security_type`,
+    optional `--zone`, `--private-ip-address`, `--tags`, and the plan (`azure_vm_plan`) when given. No identity:
+    play 2 creates or finds the managed identity and assigns it, as today. The VM's resource group is created
+    when missing (as `vault.yml` does for `azure_resource_group`).
+  - present: adopted. Stop (no change made) when its NIC is not in `azure_vm_subnet_id`, when it has a public
+    IP, or when it is not running (print `az vm start ...`; the playbook does not start it). Size, image, disk
+    and tags of an existing VM are not compared and never changed.
+- **Read-only checks before any write:** the subnet exists and its VNet is in `azure_location` (a VM must be in
+  its VNet's region); the SSH public key file exists; for a marketplace URN the terms are accepted
+  (`az vm image terms show`), otherwise stop and print the `az vm image terms accept` command for the owner.
+- **First SSH connection without trust-on-first-use.** `ansible.cfg` has `host_key_checking = True`. The VM's
+  host key is read through Azure (`az vm run-command invoke`, `RunShellScript`,
+  `cat /etc/ssh/ssh_host_ed25519_key.pub`), an authenticated channel, and written to `.cache/known_hosts` in the
+  repo (ignored by git). For an adopted VM the key is first looked up, read-only, in `.cache/known_hosts` and then
+  in the owner's `~/.ssh/known_hosts` (`ssh-keygen -F`); only when neither has it is the run command used (its
+  first call adds the RunCommandLinux extension to the VM: the one thing the play may add to an adopted VM; my
+  call). The play adds `-o UserKnownHostsFile="<repo>/.cache/known_hosts ~/.ssh/known_hosts"` to
+  the host's SSH arguments (kept: what the inventory already has). The owner's `~/.ssh/known_hosts` is never
+  written. The run command is called only when `.cache/known_hosts` has no entry for that IP.
+- Then `wait_for_connection` (SSH and Python up), and an outbound check from the VM (my call): HTTPS to the PGDG
+  repository and to the Key Vault endpoint (`https://<vault>.vault.azure.net`, any HTTP status counts as
+  reachable). A failure stops the run before anything is installed, naming the URL and pointing at the subnet's
+  outbound path (NAT gateway).
+- **firewalld** (server role, every VM): when `systemctl is-active firewalld` says active, open
+  `<olympos_ui_port>/tcp` and `8443/tcp` permanently and immediately (`ansible.posix.firewalld`). Inactive or
+  missing firewalld: nothing.
+- **DNS wait**, as decided: the host names of `olympos_public_url` and `olympos_gateway_url` are resolved on the
+  control node with the system resolver (Python `socket.getaddrinfo`, so macOS split DNS for a VPN works; no
+  `dig`). If every name already resolves to the private IP, there is no pause. Otherwise the run prints the IP
+  and the names and pauses until the owner presses Enter, then resolves again; a name that still does not
+  point at the IP stops the run, naming it (run again: the VM is adopted and the run goes on from there).
+  `azure_vm_dns_wait: false` skips the wait and the check (for example while testing with `/etc/hosts`).
+- **Re-run**: VM present, known_hosts entry present, DNS right: nothing created, no pause, `changed=0`.
+
+### Non-goals
+
+- Public IP, NSG rules, VNet/subnet, DNS records (the owner's).
+- A separate data disk (PostgreSQL stays on the OS disk), backups or snapshots of the VM, scale sets.
+- Deleting or resizing a VM. Accepting image terms.
+- Other clouds, and VMs outside Azure (`olympos_azure_vm: false` keeps `ansible_host` from the inventory).
+
+### Anti-goals
+
+- Changing or recreating an existing VM (it may hold the Olympos database).
+- A public IP or an NSG appearing because of an `az vm create` default.
+- Trusting the first SSH host key blindly, or writing to the owner's `~/.ssh`.
+- Accepting license terms on the owner's behalf.
+
+### Constraints
+
+- Same as the rest: `az` with `--subscription`, no `az login`/`logout`/`account set`, no new Python packages
+  or collections, failure messages in English naming the variable or command. Tests never reach Azure.
+- The control node must reach the private IP over SSH (VPN or peering; the owner's network).
+- The VM image must have the Azure Linux agent (for `run-command`), `sshd` with an ed25519 host key and Python 3
+  (Rocky 9 marketplace images have all three), and match the size's CPU architecture (az refuses otherwise).
+- `pause` in a run without a terminal does not wait; the check after it then stops the run when DNS is not
+  ready, which is the right outcome there too.
+
+### Inventory variables (new)
+
+- `azure_vm_create` — bool, default `false`.
+- `azure_vm_subnet_id` — required with `azure_vm_create`.
+- `azure_vm_image` — required; URN or resource ID.
+- `azure_vm_plan` — optional dict `{name, product, publisher}` for an image resource ID made from a marketplace
+  image with a plan (`az vm create` finds the plan of a marketplace URN itself).
+- `azure_vm_ssh_public_key_path` — required.
+- `azure_vm_size` — default `Standard_D2s_v5`.
+- `azure_vm_os_disk_size_gb` — default `64`; `azure_vm_os_disk_sku` — default `Premium_LRS`.
+- `azure_vm_security_type` — default `TrustedLaunch` (`Standard` for an image without it).
+- `azure_vm_zone`, `azure_vm_private_ip`, `azure_vm_tags` — optional.
+- `azure_vm_dns_wait` — default `true`.
+- Existing ones used: `azure_vm_name`, `azure_vm_resource_group`, `azure_location`, `azure_subscription_id`,
+  `ansible_user`, `olympos_public_url`, `olympos_gateway_url`. `ansible_host` must not be set in the inventory
+  with `azure_vm_create: true` (the run stops if it is and differs from the VM's IP).
+
+### My calls (the owner can override)
+
+- VM before the Azure checks: in `site.yml` and `recover.yml` the VM play runs first, so a run that later stops
+  on an Azure check (a missing key in recover, say) leaves an empty VM, which the next run adopts. The
+  alternative, moving the read-only Azure checks before the VM, would split the roles.
+- Check mode (`--check`): with the VM present it reads as usual; with the VM missing, or present but with a host
+  key known neither in `.cache/known_hosts` nor in `~/.ssh/known_hosts`, it reports that and stops, since the
+  later plays need a VM to talk to and the run command is never called in check mode.
+- Defaults above (size, disk 64 GB Premium SSD). `az vm create` delete options stay at their default, so
+  deleting the VM leaves its OS disk (with the database) behind.
+
+### Tests
+
+- Fake `az` gains `vm show --show-details`, `vm create`, `vm run-command invoke`, `network vnet subnet show`
+  and `vm image terms show`, with VMs, subnets and accepted terms in its JSON state. `vm create` and
+  `vm run-command invoke` count as writes.
+- `tests/vm_cases.json` through `tests/run_azure_cases.sh --cases` and a `tests/vm_only.yml`: fresh (created
+  with the subnet, no public IP, no NSG, the image and key; `ansible_host` and `.cache/known_hosts` set; a second
+  run has no writes and `changed=0`), existing VM adopted, wrong subnet, public IP, stopped VM, missing subnet,
+  subnet in another region, terms not accepted, DNS still wrong after the pause, `ansible_host` set in the
+  inventory, `azure_vm_create` with `olympos_azure_vm: false`, check mode with a missing VM. The DNS answers come
+  from a test-only variable, since `.invalid` names never resolve.
+- firewalld: the Rocky e2e container runs firewalld and the test asserts both ports are open after the run (if
+  firewalld cannot run in the container, the builder says so and the task is covered by its skip on Ubuntu).
+- `make lint` covers `vm.yml`; the existing azure, recover and container e2e tests keep passing (they leave
+  `azure_vm_create` off).
+
+### Left to the builder
+
+- Task layout of the `vm` role, retry counts for `run-command` and `wait_for_connection`, how the resolver is
+  called (a filter in `filter_plugins/olympos.py` is fine), the exact `pause` text.
 
 ## Approaches considered
 
