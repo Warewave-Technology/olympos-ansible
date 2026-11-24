@@ -6,6 +6,10 @@
 #             against its manifest and restored into the empty database before the server starts.
 #   external  for example Azure Database for PostgreSQL: the server is installed against the existing database
 #             (olympos_database_dsn_ref); no PostgreSQL server on the VM.
+# With azure_vm_create, the new VM is created (or adopted) first, as in site.yml.
+- name: Create or adopt the Azure VM
+  ansible.builtin.import_playbook: vm.yml
+
 - name: Inspect the VM
   ansible.builtin.import_playbook: facts.yml
 

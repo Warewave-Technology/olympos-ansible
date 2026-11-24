@@ -1,0 +1,40 @@
+---
+# Only for a VM that does not exist yet. A marketplace image with a plan can only be deployed once its terms are
+# accepted on the subscription; accepting them is the owner's decision, so the run stops with the command instead.
+# An image resource ID is not checked here (its plan, if any, comes from azure_vm_plan).
+- name: Look up the marketplace image
+  ansible.builtin.command:
+    argv: [az, vm, image, show, --urn, "{{ azure_vm_image }}", --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_image_show
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  when: not olympos_vm_exists and olympos_vm_image_is_urn
+
+- name: Stop when the image cannot be found
+  ansible.builtin.fail:
+    msg: >-
+      Could not find the image azure_vm_image ({{ azure_vm_image }}) in {{ azure_location }}:
+      {{ olympos_az_image_show.stderr | trim }}
+  when: olympos_az_image_show is not skipped and olympos_az_image_show.rc != 0
+
+- name: Read whether the terms of the image are accepted
+  ansible.builtin.command:
+    argv: [az, vm, image, terms, show, --urn, "{{ azure_vm_image }}", --subscription, "{{ azure_subscription_id }}",
+           --output, json]
+  register: olympos_az_image_terms
+  changed_when: false
+  check_mode: false
+  when:
+    - olympos_az_image_show is not skipped
+    - (olympos_az_image_show.stdout | from_json).plan | default(none, true) is not none
+
+- name: Stop when the terms of the image are not accepted
+  ansible.builtin.assert:
+    that: (olympos_az_image_terms.stdout | from_json).accepted | bool
+    fail_msg: >-
+      The terms of the image {{ azure_vm_image }} (azure_vm_image) are not accepted on subscription
+      {{ azure_subscription_id }}. The playbook never accepts license terms. To accept them, read them and run:
+      az vm image terms accept --urn {{ azure_vm_image }} --subscription {{ azure_subscription_id }}
+    quiet: true
+  when: olympos_az_image_terms is not skipped

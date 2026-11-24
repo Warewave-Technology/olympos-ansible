@@ -1,0 +1,45 @@
+---
+# A new VM, only when none exists by that name. --public-ip-address "" and --nsg "" stop az vm create from adding
+# its defaults (a public IP and an NSG with SSH open); the VM gets no identity here (play 2 assigns it).
+# az vm create on an existing VM would redeploy it, so it never runs then.
+- name: Look up the resource group of the VM
+  ansible.builtin.command:
+    argv: [az, group, show, --name, "{{ azure_vm_resource_group }}", --subscription, "{{ azure_subscription_id }}", --output, none]
+  register: olympos_az_vm_rg_show
+  changed_when: false
+  check_mode: false
+  failed_when: olympos_az_vm_rg_show.rc != 0 and olympos_az_vm_rg_show.stderr is not search('[(]ResourceGroupNotFound[)]')
+  when: not olympos_vm_exists
+
+- name: Create the resource group of the VM
+  ansible.builtin.command:
+    argv: [az, group, create, --name, "{{ azure_vm_resource_group }}", --location, "{{ azure_location }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  changed_when: true
+  when: not olympos_vm_exists and olympos_az_vm_rg_show.rc != 0
+
+- name: Create the VM (private IP only, in azure_vm_subnet_id)
+  ansible.builtin.command:
+    argv: >-
+      {{ ['az', 'vm', 'create', '--resource-group', azure_vm_resource_group, '--name', azure_vm_name,
+          '--location', azure_location, '--image', azure_vm_image, '--size', azure_vm_size,
+          '--subnet', azure_vm_subnet_id, '--public-ip-address', '', '--nsg', '',
+          '--admin-username', ansible_user, '--authentication-type', 'ssh',
+          '--ssh-key-values', azure_vm_ssh_public_key_path | expanduser,
+          '--os-disk-size-gb', azure_vm_os_disk_size_gb | string, '--storage-sku', azure_vm_os_disk_sku,
+          '--security-type', azure_vm_security_type]
+         + (['--zone', azure_vm_zone | string] if azure_vm_zone | string | length > 0 else [])
+         + (['--private-ip-address', azure_vm_private_ip] if azure_vm_private_ip | length > 0 else [])
+         + ((['--tags'] + azure_vm_tags | dict2items | map(attribute='key') | zip(azure_vm_tags | dict2items
+            | map(attribute='value')) | map('join', '=') | list) if azure_vm_tags | length > 0 else [])
+         + (['--plan-name', azure_vm_plan.name, '--plan-product', azure_vm_plan.product,
+             '--plan-publisher', azure_vm_plan.publisher] if azure_vm_plan | length > 0 else [])
+         + ['--subscription', azure_subscription_id, '--output', 'json'] }}
+  changed_when: true
+  register: olympos_az_vm_create
+  when: not olympos_vm_exists
+
+- name: Record the private IP of the new VM
+  ansible.builtin.set_fact:
+    olympos_vm_private_ip: "{{ (olympos_az_vm_create.stdout | from_json).privateIpAddress }}"
+  when: not olympos_vm_exists

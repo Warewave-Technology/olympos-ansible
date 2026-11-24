@@ -1,0 +1,14 @@
+---
+# The VM play of site.yml and recover.yml, before facts.yml: with azure_vm_create: true it creates the Azure VM
+# in the owner's subnet (or adopts the one that exists), sets ansible_host to its private IP, trusts its host key
+# as read through Azure, checks that the VM reaches the internet, and waits until DNS points at it
+# (README › Create the VM). Without azure_vm_create it does nothing: ansible_host comes from the inventory.
+# Tagged always: every later play needs the VM's address.
+- name: Create or adopt the Azure VM
+  hosts: olympos
+  gather_facts: false
+  become: false
+  tags: [always]
+  roles:
+    - role: vm
+      when: azure_vm_create | default(false) | bool

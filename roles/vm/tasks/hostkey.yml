@@ -1,0 +1,80 @@
+---
+# The first SSH connection to the VM without trusting its key blindly (ansible.cfg: host_key_checking = True).
+# The key is looked up in olympos_known_hosts_file (the repo's .cache, ignored by git), then in the owner's own
+# known_hosts file, which is only read. Only when neither has it is it read through Azure, an authenticated
+# channel: az vm run-command runs `cat` on the VM (its first call adds the RunCommandLinux extension, the one
+# thing this play may add to an existing VM) and the key is written to olympos_known_hosts_file.
+- name: Look for the VM's host key in the known_hosts files
+  ansible.builtin.command:
+    argv: [ssh-keygen, -F, "{{ olympos_vm_private_ip }}", -f, "{{ item | expanduser }}"]
+  loop:
+    - "{{ olympos_known_hosts_file }}"
+    - "{{ olympos_user_known_hosts_file }}"
+  register: olympos_vm_known_host
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Record whether the host key is known
+  ansible.builtin.set_fact:
+    olympos_vm_host_key_known: >-
+      {{ olympos_vm_known_host.results | selectattr('rc', 'equalto', 0) | map(attribute='stdout')
+         | select('search', '(?m)^[^#]') | list | length > 0 }}
+
+- name: Stop in check mode when the host key is not known
+  ansible.builtin.fail:
+    msg: >-
+      Check mode: the host key of {{ azure_vm_name }} ({{ olympos_vm_private_ip }}) is in neither
+      {{ olympos_known_hosts_file }} nor {{ olympos_user_known_hosts_file }}. A real run reads it through Azure
+      (az vm run-command); check mode never runs a command on the VM, so the dry run stops here.
+  when: ansible_check_mode and not olympos_vm_host_key_known
+
+# A new VM's agent may not take commands for a minute or two after the create.
+- name: Read the VM's ed25519 host key through Azure
+  ansible.builtin.command:
+    argv: [az, vm, run-command, invoke, --resource-group, "{{ azure_vm_resource_group }}", --name, "{{ azure_vm_name }}",
+           --command-id, RunShellScript, --scripts, cat /etc/ssh/ssh_host_ed25519_key.pub,
+           --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_vm_hostkey
+  changed_when: true
+  retries: "{{ olympos_azure_retries }}"
+  delay: "{{ olympos_azure_retry_delay }}"
+  until: olympos_az_vm_hostkey.rc == 0
+  when: not olympos_vm_host_key_known
+
+- name: Record the host key
+  ansible.builtin.set_fact:
+    olympos_vm_host_key: >-
+      {{ ((olympos_az_vm_hostkey.stdout | from_json).value | map(attribute='message') | join('\n'))
+         | regex_search('ssh-ed25519 [A-Za-z0-9+/]+=*') | default('', true) }}
+  when: not olympos_vm_host_key_known
+
+- name: Stop when the host key could not be read
+  ansible.builtin.fail:
+    msg: >-
+      az vm run-command on {{ azure_vm_name }} returned no ed25519 host key (/etc/ssh/ssh_host_ed25519_key.pub):
+      {{ (olympos_az_vm_hostkey.stdout | from_json).value | map(attribute='message') | join(' ') | trim }}
+  when: not olympos_vm_host_key_known and olympos_vm_host_key | length == 0
+
+- name: Create the directory of the known_hosts file
+  ansible.builtin.file:
+    path: "{{ olympos_known_hosts_file | expanduser | dirname }}"
+    state: directory
+    mode: "0700"
+  when: not olympos_vm_host_key_known
+
+- name: Write the host key to the known_hosts file
+  ansible.builtin.known_hosts:
+    path: "{{ olympos_known_hosts_file | expanduser }}"
+    name: "{{ olympos_vm_private_ip }}"
+    key: "{{ olympos_vm_private_ip }} {{ olympos_vm_host_key }}"
+    hash_host: false
+    state: present
+  when: not olympos_vm_host_key_known
+
+# Both files: the repo's first, then the owner's own. Whatever the inventory already passes to ssh is kept.
+- name: Let SSH use the known_hosts files
+  ansible.builtin.set_fact:
+    ansible_ssh_common_args: >-
+      {{ (hostvars[inventory_hostname].ansible_ssh_common_args | default('') ~ ' -o UserKnownHostsFile="'
+          ~ olympos_known_hosts_file ~ ' ' ~ olympos_user_known_hosts_file ~ '"') | trim }}

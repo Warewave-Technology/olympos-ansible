@@ -154,5 +154,23 @@ class ResolveTest(unittest.TestCase):
         self.assertEqual(ips, sorted(set(ips)))
 
 
+
+class DnsWrongTest(unittest.TestCase):
+    def setUp(self):
+        self.f = _load().olympos_dns_wrong
+
+    def test_right_name_is_not_listed(self):
+        self.assertEqual(self.f({"a.example": ["10.0.0.4"]}, "10.0.0.4"), [])
+
+    def test_ipv6_answers_are_ignored(self):
+        self.assertEqual(self.f({"a.example": ["10.0.0.4", "fd00::4"]}, "10.0.0.4"), [])
+
+    def test_other_or_extra_address_is_wrong(self):
+        self.assertEqual(self.f({"a.example": ["10.0.0.4", "10.0.0.9"], "b.example": ["10.0.0.9"]}, "10.0.0.4"),
+                         ["a.example", "b.example"])
+
+    def test_unresolved_name_is_wrong(self):
+        self.assertEqual(self.f({"a.example": []}, "10.0.0.4"), ["a.example"])
+
 if __name__ == "__main__":
     unittest.main()

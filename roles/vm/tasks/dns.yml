@@ -1,0 +1,51 @@
+---
+# The owner creates the DNS records once the VM has its private IP. The names of olympos_public_url and
+# olympos_gateway_url are resolved on the control node with the system resolver (filter olympos_resolve: getaddrinfo,
+# so a VPN's split DNS applies). When they already point at the IP, nothing waits; otherwise the run pauses until
+# the owner presses Enter, then checks once more and stops naming what is still wrong (a re-run adopts the VM and
+# goes on from there). Without a terminal the pause does not wait, and the check stops the run.
+# olympos_dns_answers (name -> list of addresses) replaces the resolver in tests only.
+- name: Wait until DNS points at the VM
+  delegate_to: localhost
+  become: false
+  vars:
+    olympos_vm_dns_names: >-
+      {{ [olympos_public_url | urlsplit('hostname'), olympos_gateway_url | regex_replace(':[0-9]+$', '')] | unique }}
+    # A name is right when its IPv4 answers are exactly the VM's private IP (filter olympos_dns_wrong).
+    olympos_vm_dns_wrong: >-
+      {{ olympos_vm_dns | olympos_dns_wrong(olympos_vm_private_ip) if olympos_vm_dns is defined else olympos_vm_dns_names }}
+  block:
+    - name: Resolve the DNS names of the server
+      ansible.builtin.set_fact:
+        olympos_vm_dns: "{{ dict(olympos_vm_dns_names | zip(olympos_vm_dns_names | map('olympos_resolve'))) }}"
+      when: olympos_dns_answers is not defined
+
+    - name: Take the DNS answers of the test
+      ansible.builtin.set_fact:
+        olympos_vm_dns: "{{ dict(olympos_vm_dns_names | zip(olympos_vm_dns_names | map('extract', olympos_dns_answers)
+                            | map('default', []))) }}"
+      when: olympos_dns_answers is defined
+
+    - name: Ask the owner to create the DNS records
+      ansible.builtin.pause:
+        prompt: |-
+          The VM {{ azure_vm_name }} has the private IP {{ olympos_vm_private_ip }}. Point these DNS names at it:
+          {% for name in olympos_vm_dns_wrong %}
+            {{ name }} -> {{ olympos_vm_private_ip }}   (now: {{ olympos_vm_dns[name] | join(', ') or 'does not resolve' }})
+          {% endfor %}
+          Press Enter when the records are in place (Ctrl+C, then A, stops the run)
+      when: olympos_vm_dns_wrong | length > 0
+
+    - name: Resolve the DNS names again
+      ansible.builtin.set_fact:
+        olympos_vm_dns: "{{ dict(olympos_vm_dns_names | zip(olympos_vm_dns_names | map('olympos_resolve'))) }}"
+      when: olympos_dns_answers is not defined and olympos_vm_dns_wrong | length > 0
+
+    - name: Stop when a DNS name does not point at the VM
+      ansible.builtin.fail:
+        msg: >-
+          {% for name in olympos_vm_dns_wrong %}{{ name }} resolves to {{ olympos_vm_dns[name] | join(', ') or 'nothing' }},
+          not to {{ olympos_vm_private_ip }}. {% endfor %}Point the DNS names of olympos_public_url and olympos_gateway_url
+          at the private IP {{ olympos_vm_private_ip }} of {{ azure_vm_name }} and run the playbook again (it adopts the
+          VM). With records not visible from this machine, set azure_vm_dns_wait: false.
+      when: olympos_vm_dns_wrong | length > 0

@@ -1,0 +1,48 @@
+---
+# A VM that exists is adopted as it is: its size, image, disks and tags are not compared and never changed.
+# It must be in azure_vm_subnet_id, have no public IP and be running; otherwise the run stops before any write.
+# Resource IDs are compared in lower case (ARM does not keep one spelling).
+- name: Look up the network interface of the VM
+  ansible.builtin.command:
+    argv: [az, network, nic, show, --ids, "{{ olympos_vm.networkProfile.networkInterfaces[0].id }}",
+           --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_vm_nic
+  changed_when: false
+  check_mode: false
+  when: olympos_vm_exists
+
+- name: Record the private IP and the subnet of the VM
+  ansible.builtin.set_fact:
+    olympos_vm_private_ip: "{{ (olympos_vm.privateIps | default('', true)).split(',')[0] | trim }}"
+    olympos_vm_subnet: "{{ ((olympos_az_vm_nic.stdout | from_json).ipConfigurations | first).subnet.id }}"
+  when: olympos_vm_exists
+
+- name: Stop when the VM is in another subnet
+  ansible.builtin.assert:
+    that: olympos_vm_subnet | lower == azure_vm_subnet_id | lower
+    fail_msg: >-
+      The VM {{ azure_vm_name }} exists, but its network interface is in the subnet {{ olympos_vm_subnet }}, not in
+      azure_vm_subnet_id ({{ azure_vm_subnet_id }}). The playbook never moves or recreates a VM: fix
+      azure_vm_subnet_id, or choose another azure_vm_name for a new VM.
+    quiet: true
+  when: olympos_vm_exists
+
+- name: Stop when the VM has a public IP
+  ansible.builtin.assert:
+    that: olympos_vm.publicIps | default('', true) | trim == ''
+    fail_msg: >-
+      The VM {{ azure_vm_name }} has the public IP {{ olympos_vm.publicIps }}, but azure_vm_create makes and adopts
+      private-only VMs. The playbook does not change the VM: remove the public IP from it yourself, or choose
+      another azure_vm_name.
+    quiet: true
+  when: olympos_vm_exists
+
+- name: Stop when the VM is not running
+  ansible.builtin.assert:
+    that: olympos_vm.powerState | default('') == 'VM running'
+    fail_msg: >-
+      The VM {{ azure_vm_name }} is not running ({{ olympos_vm.powerState | default('no power state') }}). The playbook
+      does not start it. Start it, then run the playbook again:
+      az vm start --resource-group {{ azure_vm_resource_group }} --name {{ azure_vm_name }} --subscription {{ azure_subscription_id }}
+    quiet: true
+  when: olympos_vm_exists

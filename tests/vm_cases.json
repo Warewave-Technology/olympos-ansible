@@ -635,7 +635,8 @@
      "--subscription": 0
     },
     "facts": {
-     "ansible_host": ""
+     "olympos_vm_private_ip": "",
+     "ansible_ssh_common_args": ""
     }
    }
   }

@@ -96,6 +96,12 @@ def olympos_resolve(name):
     return sorted({info[4][0] for info in infos})
 
 
+def olympos_dns_wrong(answers, ip):
+    """The names in answers ({name: [addresses]}) whose IPv4 addresses are not exactly [ip], in order. IPv6 answers
+    are ignored: the VM has a private IPv4 address only."""
+    return [name for name, addrs in answers.items() if [a for a in addrs if ":" not in a] != [ip]]
+
+
 class FilterModule:
     def filters(self):
         return {
@@ -105,4 +111,5 @@ class FilterModule:
             "olympos_self_copy_problem": olympos_self_copy_problem,
             "olympos_pick_backup": olympos_pick_backup,
             "olympos_resolve": olympos_resolve,
+            "olympos_dns_wrong": olympos_dns_wrong,
         }

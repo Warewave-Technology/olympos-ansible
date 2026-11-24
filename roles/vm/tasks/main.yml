@@ -1,0 +1,143 @@
+---
+# The Azure VM of one Olympos server (DESIGN.md › VM provisioning): created when missing, verified when present,
+# never changed. Private only: the NIC goes into the owner's subnet (azure_vm_subnet_id) with no public IP and no
+# NSG of its own; the VNet, the subnet, its NSG and its NAT gateway are the owner's. No identity at create: play 2
+# (the azure role) creates or finds the managed identity and assigns it, as for a VM made by hand.
+#
+# The az calls run on the control node with the owner's az session (delegate_to: localhost); ansible_host and
+# the SSH arguments land on the VM host. Every check below comes before the first write, so a stop here
+# changes nothing.
+- name: Create or adopt the Azure VM
+  delegate_to: localhost
+  become: false
+  block:
+    - name: Stop when the VM would not be an Azure VM with a managed identity
+      ansible.builtin.assert:
+        that: olympos_azure_vm | bool
+        fail_msg: >-
+          azure_vm_create needs olympos_azure_vm: true (the new VM gets the managed identity). For a VM outside
+          Azure, set azure_vm_create: false and put its address in ansible_host.
+        quiet: true
+
+    - name: Stop when a required variable is missing
+      ansible.builtin.assert:
+        that: (lookup('ansible.builtin.vars', item, default='') | string | trim) != ''
+        fail_msg: "{{ item }} must be set in the inventory when azure_vm_create is true (see inventory/example.yml)."
+        quiet: true
+      loop: [azure_subscription_id, azure_location, azure_vm_name, azure_vm_resource_group, azure_vm_subnet_id,
+             azure_vm_image, azure_vm_ssh_public_key_path, ansible_user, olympos_public_url, olympos_gateway_url]
+
+    - name: Stop when azure_vm_image is neither a URN nor a resource ID
+      ansible.builtin.assert:
+        that: olympos_vm_image_is_urn or azure_vm_image is match('/subscriptions/')
+        fail_msg: >-
+          azure_vm_image must be a marketplace URN (publisher:offer:sku:version, for example
+          resf:rockylinux-x86_64:9-base:latest) or an image resource ID (/subscriptions/...), got '{{ azure_vm_image }}'.
+        quiet: true
+
+    - name: Check the SSH public key file
+      ansible.builtin.stat:
+        path: "{{ azure_vm_ssh_public_key_path | expanduser }}"
+        get_checksum: false
+      register: olympos_vm_ssh_key_stat
+
+    - name: Stop when the SSH public key file is missing
+      ansible.builtin.assert:
+        that: olympos_vm_ssh_key_stat.stat.exists and olympos_vm_ssh_key_stat.stat.isreg
+        fail_msg: >-
+          azure_vm_ssh_public_key_path ({{ azure_vm_ssh_public_key_path }}) is not a file on the control node. It must
+          be the public key (for example ~/.ssh/id_ed25519.pub) whose private key ansible_user signs in with.
+        quiet: true
+
+    - name: Look up the subnet
+      ansible.builtin.command:
+        argv: [az, network, vnet, subnet, show, --ids, "{{ azure_vm_subnet_id }}", --subscription, "{{ azure_subscription_id }}",
+               --output, json]
+      register: olympos_az_subnet_show
+      changed_when: false
+      check_mode: false
+      failed_when: false
+
+    - name: Stop when the subnet cannot be read
+      ansible.builtin.fail:
+        msg: >-
+          Could not read the subnet azure_vm_subnet_id ({{ azure_vm_subnet_id }}): {{ olympos_az_subnet_show.stderr | trim }}
+          The VM goes into an existing subnet; the playbook never creates one.
+      when: olympos_az_subnet_show.rc != 0
+
+    - name: Look up the VNet of the subnet
+      ansible.builtin.command:
+        argv: [az, network, vnet, show, --ids, "{{ azure_vm_subnet_id | regex_replace('(?i)/subnets/[^/]+/?$', '') }}",
+               --subscription, "{{ azure_subscription_id }}", --output, json]
+      register: olympos_az_vnet_show
+      changed_when: false
+      check_mode: false
+
+    - name: Stop when the VNet is in another region than azure_location
+      ansible.builtin.assert:
+        that: (olympos_az_vnet_show.stdout | from_json).location == azure_location
+        fail_msg: >-
+          The VNet of azure_vm_subnet_id is in {{ (olympos_az_vnet_show.stdout | from_json).location }}, but
+          azure_location is {{ azure_location }}. A VM must be in the region of its VNet: set azure_location to
+          {{ (olympos_az_vnet_show.stdout | from_json).location }}, or choose a subnet in {{ azure_location }}.
+        quiet: true
+
+    - name: Look up the VM
+      ansible.builtin.command:
+        argv: [az, vm, show, --resource-group, "{{ azure_vm_resource_group }}", --name, "{{ azure_vm_name }}", --show-details,
+               --subscription, "{{ azure_subscription_id }}", --output, json]
+      register: olympos_az_vm_show
+      changed_when: false
+      check_mode: false
+      failed_when: >-
+        olympos_az_vm_show.rc != 0
+        and olympos_az_vm_show.stderr is not search('[(]ResourceNotFound[)]|[(]ResourceGroupNotFound[)]')
+
+    - name: Record whether the VM exists
+      ansible.builtin.set_fact:
+        olympos_vm_exists: "{{ olympos_az_vm_show.rc == 0 }}"
+        olympos_vm: "{{ olympos_az_vm_show.stdout | from_json if olympos_az_vm_show.rc == 0 else {} }}"
+
+    - name: Existing VM
+      ansible.builtin.import_tasks: adopt.yml
+
+    - name: Image of a new VM
+      ansible.builtin.import_tasks: image.yml
+
+    # An ansible_host left in an inventory from a hand-made VM would point the run at another machine.
+    - name: Stop when the inventory sets ansible_host to another address
+      ansible.builtin.assert:
+        that: >-
+          hostvars[inventory_hostname].ansible_host is not defined
+          or (olympos_vm_exists and hostvars[inventory_hostname].ansible_host == olympos_vm_private_ip)
+        fail_msg: >-
+          The inventory sets ansible_host to {{ hostvars[inventory_hostname].ansible_host | default('') }}, but with
+          azure_vm_create: true the address is the private IP of the VM {{ azure_vm_name }}
+          ({{ olympos_vm_private_ip if olympos_vm_exists else 'not created yet' }}). Remove ansible_host from the
+          inventory, then run the playbook again.
+        quiet: true
+
+    - name: Stop in check mode when the VM does not exist yet
+      ansible.builtin.fail:
+        msg: >-
+          Check mode: the VM {{ azure_vm_name }} does not exist yet in {{ azure_vm_resource_group }}; a real run creates it
+          (size {{ azure_vm_size }}, image {{ azure_vm_image }}, subnet {{ azure_vm_subnet_id }}, no public IP). The
+          later plays need the VM, so the dry run stops here.
+      when: ansible_check_mode and not olympos_vm_exists
+
+    - name: New VM
+      ansible.builtin.import_tasks: create.yml
+
+    - name: Point the host at the VM's private IP
+      ansible.builtin.set_fact:
+        ansible_host: "{{ olympos_vm_private_ip }}"
+
+    - name: Host key of the VM
+      ansible.builtin.import_tasks: hostkey.yml
+
+- name: Reach the VM
+  ansible.builtin.import_tasks: connect.yml
+
+- name: Wait for DNS
+  ansible.builtin.import_tasks: dns.yml
+  when: azure_vm_dns_wait | bool

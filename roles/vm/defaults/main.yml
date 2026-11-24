@@ -1,0 +1,38 @@
+---
+# Creating the Azure VM (DESIGN.md › VM provisioning). Off unless the inventory says azure_vm_create: true.
+azure_vm_create: false
+olympos_azure_vm: true
+# Resource group of the VM; defaults to the group of the other resources (as in the azure role).
+azure_vm_resource_group: "{{ azure_resource_group }}"
+# Required with azure_vm_create: the existing subnet (full resource ID), the image (marketplace URN
+# publisher:offer:sku:version, or an image resource ID) and the SSH public key file on the control node.
+azure_vm_subnet_id: ""
+azure_vm_image: ""
+azure_vm_ssh_public_key_path: ""
+# The plan of an image resource ID made from a marketplace image with a plan: {name, product, publisher}.
+# az vm create finds the plan of a marketplace URN itself.
+azure_vm_plan: {}
+azure_vm_size: Standard_D2s_v5
+azure_vm_os_disk_size_gb: 64
+azure_vm_os_disk_sku: Premium_LRS
+azure_vm_security_type: TrustedLaunch
+azure_vm_zone: ""
+azure_vm_private_ip: ""
+azure_vm_tags: {}
+# Wait (pause) until the DNS names of olympos_public_url and olympos_gateway_url point at the VM's private IP.
+azure_vm_dns_wait: true
+
+# The VM's host key is read through Azure and kept here (ignored by git); the owner's own known_hosts file is
+# only read, never written.
+olympos_known_hosts_file: "{{ playbook_dir }}/.cache/known_hosts"
+olympos_user_known_hosts_file: ~/.ssh/known_hosts
+# Reached from the VM before anything is installed: the PGDG repository and the Key Vault.
+olympos_vm_outbound_urls:
+  - https://download.postgresql.org/pub/repos/
+  - "https://{{ azure_key_vault_name }}.vault.azure.net/"
+# Seconds to wait for SSH and Python on a new VM.
+olympos_vm_ssh_timeout: 600
+
+# Shared with the azure role: the run command retries while a new VM's agent is not ready yet.
+olympos_azure_retries: 20
+olympos_azure_retry_delay: 15

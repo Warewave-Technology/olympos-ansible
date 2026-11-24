@@ -1,4 +1,8 @@
 ---
+# Play 0: with azure_vm_create, create or adopt the Azure VM and point the host at its private IP.
+- name: Create or adopt the Azure VM
+  ansible.builtin.import_playbook: vm.yml
+
 # Play 1: the VM, read-only. Only facts are collected; nothing is changed.
 - name: Inspect the VM
   ansible.builtin.import_playbook: facts.yml
