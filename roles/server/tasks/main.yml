@@ -111,5 +111,8 @@
 - name: Configuration, TLS and drop-in
   ansible.builtin.import_tasks: config.yml
 
+- name: Host firewall (firewalld)
+  ansible.builtin.import_tasks: firewall.yml
+
 - name: Check the configuration, start the service and wait for it
   ansible.builtin.import_tasks: service.yml

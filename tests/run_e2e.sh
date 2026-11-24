@@ -11,7 +11,8 @@
 # Per distro (olympos_azure_vm: false, a generated service principal PEM and UI certificate):
 #   1  v0.1.0-rc.4  stops at check-config: "key vault: read the HMAC secret" (the fake vault does not
 #                   resolve); package, config, TLS files, drop-in are in place, the service never started
-#   2  v0.1.0-rc.4  -e olympos_skip_check_config=true: the service starts and logs "load hmac key"
+#   2  v0.1.0-rc.4  -e olympos_skip_check_config=true: the service starts and logs "load hmac key"; on Rocky,
+#                   firewalld (running in that container) has 443/tcp and 8443/tcp open
 #   3  v0.1.0       upgrade: a pre-upgrade dump of the rc.4 database, the new version installed
 #   4  v0.1.0-rc.4  downgrade: refused ("downgrades are not supported"), nothing changed
 #   5  v0.1.0       idempotency: PLAY RECAP shows changed=0
@@ -205,6 +206,16 @@ PY
   case "$st" in active | activating) pass "unit is $st (active or restarting)";; *) fail "unit is '$st'";; esac
   say "  unit: $(vm systemctl show olympos-server -p ActiveState -p SubState --value | tr '\n' ' ')"
   say "  log:  $(vm journalctl -u olympos-server --no-pager -n 40 | grep 'load hmac key' | tail -1 | cut -c1-200)"
+  # firewalld runs in the Rocky container only (tests/containers/rocky/Dockerfile).
+  if [ "$distro" = rocky ]; then
+    ports="$(vm firewall-cmd --list-ports 2>&1 || true)"
+    say "  firewalld ($(vm systemctl is-active firewalld 2>&1 || true)): ports '$ports'"
+    check "firewalld opens 443/tcp" grep -qw '443/tcp' <<<"$ports"
+    check "firewalld opens 8443/tcp" grep -qw '8443/tcp' <<<"$ports"
+    check "the ports are permanent" grep -qw '8443/tcp' <<<"$(vm firewall-cmd --permanent --list-ports 2>&1 || true)"
+  else
+    check "no firewalld on Ubuntu (the firewall task is skipped)" test "$(vm systemctl is-active firewalld 2>&1 || true)" != active
+  fi
   # The upgrade test needs a migrated database: the service must have run its migrations while it
   # started (before it failed at "load hmac key"). A psql failure is a test failure.
   goose="$(vm runuser -u postgres -- psql -d olympos -Atc "select to_regclass('goose_db_version')" 2>&1)" \
