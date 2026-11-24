@@ -4,7 +4,8 @@
 # An image resource ID is not checked here (its plan, if any, comes from azure_vm_plan).
 - name: Look up the marketplace image
   ansible.builtin.command:
-    argv: [az, vm, image, show, --urn, "{{ azure_vm_image }}", --subscription, "{{ azure_subscription_id }}", --output, json]
+    argv: [az, vm, image, show, --urn, "{{ azure_vm_image }}", --location, "{{ olympos_vm_location }}",
+           --subscription, "{{ azure_subscription_id }}", --output, json]
   register: olympos_az_image_show
   changed_when: false
   check_mode: false

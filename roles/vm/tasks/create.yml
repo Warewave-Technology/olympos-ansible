@@ -13,7 +13,7 @@
 
 - name: Create the resource group of the VM
   ansible.builtin.command:
-    argv: [az, group, create, --name, "{{ azure_vm_resource_group }}", --location, "{{ azure_location }}",
+    argv: [az, group, create, --name, "{{ azure_vm_resource_group }}", --location, "{{ olympos_vm_location }}",
            --subscription, "{{ azure_subscription_id }}", --output, none]
   changed_when: true
   when: not olympos_vm_exists and olympos_az_vm_rg_show.rc != 0
@@ -22,7 +22,7 @@
   ansible.builtin.command:
     argv: >-
       {{ ['az', 'vm', 'create', '--resource-group', azure_vm_resource_group, '--name', azure_vm_name,
-          '--location', azure_location, '--image', azure_vm_image, '--size', azure_vm_size,
+          '--location', olympos_vm_location, '--image', azure_vm_image, '--size', azure_vm_size,
           '--subnet', azure_vm_subnet_id, '--public-ip-address', '', '--nsg', '',
           '--admin-username', ansible_user, '--authentication-type', 'ssh',
           '--ssh-key-values', azure_vm_ssh_public_key_path | expanduser,

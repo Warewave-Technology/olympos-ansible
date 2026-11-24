@@ -172,6 +172,9 @@ from nothing to a server answering `/readyz`, the VM included. Azure only (the e
 - **Trusted Launch**: the owner's image supports it; `azure_vm_security_type` defaults to `TrustedLaunch`.
 - **firewalld**: when it is active on the VM, the server role opens the UI port and 8443 (on every VM, created
   or not; this was a non-goal while the VMs were made by hand).
+- **One NIC, always.** The VM has exactly one network interface; an adopted VM with more stops the run.
+- **Never a public IP.** If the server must be reachable from the internet, a load balancer goes in front of it
+  (the owner's, outside this playbook). An adopted VM with a public IP stops the run, and the message says so.
 
 ### Approaches
 
@@ -197,20 +200,25 @@ from nothing to a server answering `/readyz`, the VM included. Azure only (the e
     optional `--zone`, `--private-ip-address`, `--tags`, and the plan (`azure_vm_plan`) when given. No identity:
     play 2 creates or finds the managed identity and assigns it, as today. The VM's resource group is created
     when missing (as `vault.yml` does for `azure_resource_group`).
-  - present: adopted. Stop (no change made) when its NIC is not in `azure_vm_subnet_id`, when it has a public
-    IP, or when it is not running (print `az vm start ...`; the playbook does not start it). Size, image, disk
+  - present: adopted. Stop (no change made) when it has more than one NIC, when its NIC is not in
+    `azure_vm_subnet_id`, when it has a public IP, or when it is not running (print `az vm start ...`; the playbook does not start it). Size, image, disk
     and tags of an existing VM are not compared and never changed.
 - **Read-only checks before any write:** the subnet exists and its VNet is in `azure_location` (a VM must be in
-  its VNet's region); the SSH public key file exists; for a marketplace URN the terms are accepted
-  (`az vm image terms show`), otherwise stop and print the `az vm image terms accept` command for the owner.
+  its VNet's region; region names compared without case and spaces, so `West Europe` matches `westeurope`); the
+  SSH public key file exists; for a new VM from a marketplace URN the image exists in `azure_location` and its
+  terms are accepted (`az vm image terms show`), otherwise stop and print the `az vm image terms accept` command
+  for the owner. The inventory's `ansible_ssh_common_args` must not set `UserKnownHostsFile` itself (ssh keeps
+  the first value, so the repo's file would be ignored); the run stops and says so.
 - **First SSH connection without trust-on-first-use.** `ansible.cfg` has `host_key_checking = True`. The VM's
   host key is read through Azure (`az vm run-command invoke`, `RunShellScript`,
   `cat /etc/ssh/ssh_host_ed25519_key.pub`), an authenticated channel, and written to `.cache/known_hosts` in the
-  repo (ignored by git). For an adopted VM the key is first looked up, read-only, in `.cache/known_hosts` and then
+  repo (ignored by git). A VM created in this run always gets its key this way (its IP may still be listed with
+  an older machine's key). For an adopted VM the key is first looked up, read-only, in `.cache/known_hosts` and then
   in the owner's `~/.ssh/known_hosts` (`ssh-keygen -F`); only when neither has it is the run command used (its
   first call adds the RunCommandLinux extension to the VM: the one thing the play may add to an adopted VM; my
-  call). The play adds `-o UserKnownHostsFile="<repo>/.cache/known_hosts ~/.ssh/known_hosts"` to
-  the host's SSH arguments (kept: what the inventory already has). The owner's `~/.ssh/known_hosts` is never
+  call). The run command is retried until its output holds an ed25519 key. The play adds
+  `-o 'UserKnownHostsFile="<repo>/.cache/known_hosts" "~/.ssh/known_hosts"'` to the host's SSH arguments (kept:
+  what the inventory already has); each path is quoted, so a path with spaces works (OpenSSH 8.7 or newer). The owner's `~/.ssh/known_hosts` is never
   written. The run command is called only when `.cache/known_hosts` has no entry for that IP.
 - Then `wait_for_connection` (SSH and Python up), and an outbound check from the VM (my call): HTTPS to the PGDG
   repository and to the Key Vault endpoint (`https://<vault>.vault.azure.net`, any HTTP status counts as

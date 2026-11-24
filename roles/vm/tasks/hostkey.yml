@@ -32,7 +32,8 @@
       (az vm run-command); check mode never runs a command on the VM, so the dry run stops here.
   when: ansible_check_mode and not olympos_vm_host_key_known
 
-# A new VM's agent may not take commands for a minute or two after the create.
+# A new VM's agent may not take commands for a minute or two after the create, and its host keys may not be
+# written yet (cat then prints nothing, and the command still succeeds): retry until the output holds a key.
 - name: Read the VM's ed25519 host key through Azure
   ansible.builtin.command:
     argv: [az, vm, run-command, invoke, --resource-group, "{{ azure_vm_resource_group }}", --name, "{{ azure_vm_name }}",
@@ -42,7 +43,7 @@
   changed_when: true
   retries: "{{ olympos_azure_retries }}"
   delay: "{{ olympos_azure_retry_delay }}"
-  until: olympos_az_vm_hostkey.rc == 0
+  until: olympos_az_vm_hostkey.rc == 0 and olympos_az_vm_hostkey.stdout is search('ssh-ed25519 [A-Za-z0-9+/]')
   when: not olympos_vm_host_key_known
 
 - name: Record the host key
@@ -75,11 +76,13 @@
     state: present
   when: not olympos_vm_host_key_known
 
-# Both files: the repo's first, then the owner's own. ssh accepts the host when any listed file has its key, so an
-# older key for the same IP in the owner's file does no harm once the repo's file has the right one (known_hosts
-# above replaces an older entry there). Whatever the inventory already passes to ssh is kept.
+# Both files: the repo's first, then the owner's own, each quoted inside the option (OpenSSH 8.7 or newer splits
+# them like a shell), so a path with spaces works; the whole option is quoted again for Ansible's shlex split.
+# ssh accepts the host when any listed file has its key, so an older key for the same IP in the owner's file does
+# no harm once the repo's file has the right one (known_hosts above replaces an older entry there). Whatever the
+# inventory already passes to ssh is kept.
 - name: Let SSH use the known_hosts files
   ansible.builtin.set_fact:
     ansible_ssh_common_args: >-
-      {{ (hostvars[inventory_hostname].ansible_ssh_common_args | default('') ~ ' -o UserKnownHostsFile="'
-          ~ olympos_known_hosts_file ~ ' ' ~ olympos_user_known_hosts_file ~ '"') | trim }}
+      {{ (hostvars[inventory_hostname].ansible_ssh_common_args | default('') ~ ' -o '
+          ~ ('UserKnownHostsFile="' ~ olympos_known_hosts_file ~ '" "' ~ olympos_user_known_hosts_file ~ '"') | quote) | trim }}

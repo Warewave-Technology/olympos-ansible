@@ -1,7 +1,17 @@
 ---
 # A VM that exists is adopted as it is: its size, image, disks and tags are not compared and never changed.
-# It must be in azure_vm_subnet_id, have no public IP and be running; otherwise the run stops before any write.
-# Resource IDs are compared in lower case (ARM does not keep one spelling).
+# It must have one network interface (owner's decision), be in azure_vm_subnet_id, have no public IP and be
+# running; otherwise the run stops before any write. Resource IDs are compared in lower case (ARM does not keep
+# one spelling).
+- name: Stop when the VM has more than one network interface
+  ansible.builtin.assert:
+    that: olympos_vm.networkProfile.networkInterfaces | length == 1
+    fail_msg: >-
+      The VM {{ azure_vm_name }} has {{ olympos_vm.networkProfile.networkInterfaces | length }} network interfaces; an
+      Olympos VM has exactly one. The playbook does not change the VM: remove the others yourself, then run it again.
+    quiet: true
+  when: olympos_vm_exists
+
 - name: Look up the network interface of the VM
   ansible.builtin.command:
     argv: [az, network, nic, show, --ids, "{{ olympos_vm.networkProfile.networkInterfaces[0].id }}",
@@ -11,10 +21,14 @@
   check_mode: false
   when: olympos_vm_exists
 
+# The primary IP configuration; ARM does not promise it is listed first.
 - name: Record the private IP and the subnet of the VM
   ansible.builtin.set_fact:
-    olympos_vm_private_ip: "{{ (olympos_vm.privateIps | default('', true)).split(',')[0] | trim }}"
-    olympos_vm_subnet: "{{ ((olympos_az_vm_nic.stdout | from_json).ipConfigurations | first).subnet.id }}"
+    olympos_vm_private_ip: "{{ olympos_vm_ipconfig.privateIPAddress }}"
+    olympos_vm_subnet: "{{ olympos_vm_ipconfig.subnet.id }}"
+  vars:
+    olympos_vm_ipconfigs: "{{ (olympos_az_vm_nic.stdout | from_json).ipConfigurations }}"
+    olympos_vm_ipconfig: "{{ (olympos_vm_ipconfigs | selectattr('primary', 'equalto', true) | list + olympos_vm_ipconfigs) | first }}"
   when: olympos_vm_exists
 
 - name: Stop when the VM is in another subnet
@@ -31,9 +45,9 @@
   ansible.builtin.assert:
     that: olympos_vm.publicIps | default('', true) | trim == ''
     fail_msg: >-
-      The VM {{ azure_vm_name }} has the public IP {{ olympos_vm.publicIps }}, but azure_vm_create makes and adopts
-      private-only VMs. The playbook does not change the VM: remove the public IP from it yourself, or choose
-      another azure_vm_name.
+      The VM {{ azure_vm_name }} has the public IP {{ olympos_vm.publicIps }}. An Olympos VM never has one: when the
+      server must be reachable from the internet, a load balancer goes in front of it. The playbook does not change
+      the VM: remove the public IP from its network interface yourself, then run it again.
     quiet: true
   when: olympos_vm_exists
 

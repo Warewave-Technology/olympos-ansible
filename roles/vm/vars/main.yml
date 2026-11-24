@@ -1,5 +1,5 @@
 ---
 # Derived, not inventory variables.
 olympos_vm_image_is_urn: "{{ azure_vm_image is match('^[^:/]+:[^:/]+:[^:/]+:[^:/]+$') }}"
-# stderr of az for a resource that does not exist (exit 3).
-olympos_az_not_found_pattern: "[(](ResourceNotFound|ResourceGroupNotFound|NotFound)[)]"
+# Region names compared without case and spaces: "West Europe" is westeurope to ARM.
+olympos_vm_location: "{{ azure_location | lower | replace(' ', '') }}"

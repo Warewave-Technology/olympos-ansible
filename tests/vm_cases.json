@@ -95,7 +95,8 @@
      "group create --name rg-vms",
      "vm create",
      "vm run-command invoke",
-     "vm image terms show --urn resf:rockylinux-x86_64:9-base:latest"
+     "vm image terms show --urn resf:rockylinux-x86_64:9-base:latest",
+     "vm image show --urn resf:rockylinux-x86_64:9-base:latest --location westeurope"
     ]
    },
    "then": [
@@ -357,7 +358,8 @@
     "ok": false,
     "no_writes": true,
     "output": [
-     "public IP 20.1.2.3"
+     "public IP 20.1.2.3",
+     "load balancer"
     ]
    }
   },
@@ -652,6 +654,146 @@
     "output": [
      "http://127.0.0.1:9/",
      "NAT gateway"
+    ]
+   }
+  },
+  {
+   "name": "known-hosts-path-with-space",
+   "vars": {
+    "olympos_known_hosts_file": "@TMP@/dir with space/known_hosts"
+   },
+   "expect": {
+    "ok": true,
+    "checks": [
+     "vm_created"
+    ]
+   }
+  },
+  {
+   "name": "inventory-sets-known-hosts-file",
+   "vars": {
+    "ansible_ssh_common_args": "-o UserKnownHostsFile=/dev/null"
+   },
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "UserKnownHostsFile",
+     "ansible_ssh_common_args"
+    ]
+   }
+  },
+  {
+   "name": "region-name-with-spaces",
+   "vars": {
+    "azure_location": "West Europe"
+   },
+   "expect": {
+    "ok": true,
+    "log": [
+     "vm create"
+    ]
+   }
+  },
+  {
+   "name": "two-nics",
+   "state": {
+    "vms": {
+     "rg-vms/vm-olympos": {
+      "userAssignedIdentities": [],
+      "location": "westeurope",
+      "powerState": "VM running",
+      "privateIp": "10.20.0.7",
+      "publicIp": "",
+      "subnetId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos",
+      "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx",
+      "nicCount": 2
+     }
+    }
+   },
+   "files": {
+    "user_known_hosts": "10.20.0.7 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx\n"
+   },
+   "vars": {
+    "olympos_dns_answers": {
+     "olympos.example.com": [
+      "10.20.0.7"
+     ]
+    }
+   },
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "2 network interfaces"
+    ]
+   }
+  },
+  {
+   "name": "primary-ip-config-not-first",
+   "state": {
+    "vms": {
+     "rg-vms/vm-olympos": {
+      "userAssignedIdentities": [],
+      "location": "westeurope",
+      "powerState": "VM running",
+      "privateIp": "10.20.0.7",
+      "publicIp": "",
+      "subnetId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos",
+      "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx",
+      "secondaryIp": "10.20.0.9"
+     }
+    }
+   },
+   "files": {
+    "user_known_hosts": "10.20.0.7 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx\n"
+   },
+   "vars": {
+    "olympos_dns_answers": {
+     "olympos.example.com": [
+      "10.20.0.7"
+     ]
+    }
+   },
+   "expect": {
+    "ok": true,
+    "no_writes": true,
+    "checks": [
+     "vm_adopted"
+    ]
+   }
+  },
+  {
+   "name": "host-key-late",
+   "state": {
+    "vms": {
+     "rg-vms/vm-olympos": {
+      "userAssignedIdentities": [],
+      "location": "westeurope",
+      "powerState": "VM running",
+      "privateIp": "10.20.0.7",
+      "publicIp": "",
+      "subnetId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos",
+      "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx",
+      "hostKeyDelay": 2
+     }
+    }
+   },
+   "vars": {
+    "olympos_dns_answers": {
+     "olympos.example.com": [
+      "10.20.0.7"
+     ]
+    }
+   },
+   "expect": {
+    "ok": true,
+    "log_count": {
+     "vm run-command invoke": 3
+    },
+    "checks": [
+     "vm_adopted",
+     "known_host_written"
     ]
    }
   },

@@ -35,6 +35,17 @@
           resf:rockylinux-x86_64:9-base:latest) or an image resource ID (/subscriptions/...), got '{{ azure_vm_image }}'.
         quiet: true
 
+    # ssh keeps the first value of an option, so the repo's known_hosts file would be ignored.
+    - name: Stop when the inventory sets UserKnownHostsFile itself
+      ansible.builtin.assert:
+        that: hostvars[inventory_hostname].ansible_ssh_common_args | default('') is not search('(?i)UserKnownHostsFile')
+        fail_msg: >-
+          ansible_ssh_common_args in the inventory sets UserKnownHostsFile ({{ hostvars[inventory_hostname].ansible_ssh_common_args | default('') }}).
+          With azure_vm_create the playbook passes its own: {{ olympos_known_hosts_file }} (the VM's key, read through
+          Azure) and {{ olympos_user_known_hosts_file }}, and ssh would ignore the second one. Remove UserKnownHostsFile
+          from ansible_ssh_common_args (set olympos_user_known_hosts_file to use another file of yours).
+        quiet: true
+
     - name: Check the SSH public key file
       ansible.builtin.stat:
         path: "{{ azure_vm_ssh_public_key_path | expanduser }}"
@@ -75,7 +86,7 @@
 
     - name: Stop when the VNet is in another region than azure_location
       ansible.builtin.assert:
-        that: (olympos_az_vnet_show.stdout | from_json).location == azure_location
+        that: (olympos_az_vnet_show.stdout | from_json).location | lower | replace(' ', '') == olympos_vm_location
         fail_msg: >-
           The VNet of azure_vm_subnet_id is in {{ (olympos_az_vnet_show.stdout | from_json).location }}, but
           azure_location is {{ azure_location }}. A VM must be in the region of its VNet: set azure_location to

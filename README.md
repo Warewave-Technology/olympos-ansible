@@ -30,9 +30,11 @@ Azure rights of the signed-in account:
 - Contributor (or Owner) on `azure_resource_group`.
 - On `azure_vm_resource_group` (the VM's group; `azure_resource_group` when unset): write on the VM, for
   `az vm identity assign`, plus *Managed Identity Operator* on the identity (or Contributor on its group).
-- With `azure_vm_create`: *Virtual Machine Contributor* (or Contributor) on `azure_vm_resource_group`, and
+- With `azure_vm_create`: *Virtual Machine Contributor* (or Contributor) on `azure_vm_resource_group`;
   `Microsoft.Network/virtualNetworks/subnets/join/action` on the subnet (*Network Contributor* on it, for
-  example). Reading the image terms needs only read access to the subscription.
+  example) and *Reader* on its VNet (the play reads the VNet's region); and, only when `azure_vm_resource_group`
+  does not exist yet, the right to create resource groups in the subscription (Contributor there), or create the
+  group yourself first. Reading the image and its terms needs only read access to the subscription.
 - *User Access Administrator* or *Owner* for the role assignments.
 - Rights to create app registrations.
 - For the Microsoft Graph app role assignment (`User.ReadBasic.All` for the server identity): *Privileged Role
@@ -94,32 +96,37 @@ it, nothing changes: the VM is yours and `ansible_host` comes from the inventory
 What you provide, and what the playbook never creates or changes:
 
 - the subnet (`azure_vm_subnet_id`, its full resource ID), with its NSG (agents connect to 8443; you reach the UI
-  on `olympos_ui_port`) and an outbound path to the internet: a NAT gateway or a firewall route. The VM gets no
-  public IP;
+  on `olympos_ui_port`) and an outbound path to the internet: a NAT gateway or a firewall route. The VM has
+  exactly one network interface and never a public IP; when the server must be reachable from the internet, put
+  a load balancer in front of it;
 - the image (`azure_vm_image`): a marketplace URN (`publisher:offer:sku:version`) or an image resource ID. If the
   image has a plan, accept its terms yourself first; the playbook only checks and prints
   `az vm image terms accept --urn ...` when they are not accepted. For an image resource ID made from a marketplace
   image with a plan, set `azure_vm_plan`;
 - the SSH public key (`azure_vm_ssh_public_key_path`) for `ansible_user`, the VM's admin user;
 - the DNS records of `olympos_public_url` and `olympos_gateway_url`;
-- a way from this machine to the VM's private IP (VPN, peering).
+- a way from this machine to the VM's private IP (VPN, peering), and OpenSSH 8.7 or newer on this machine (macOS
+  ships a newer one).
 
 Leave `ansible_host` out of the inventory: the run sets it to the VM's private IP, and stops if the inventory has
-another value. Then run `site.yml` as usual. Play 0:
+another value. `ansible_ssh_common_args` may hold your own SSH options, but not `UserKnownHostsFile`: the run sets
+that one (see step 3) and stops if the inventory does; point `olympos_user_known_hosts_file` at another file of
+yours instead. Then run `site.yml` as usual. Play 0:
 
-1. Checks the subnet (it exists, and its VNet is in `azure_location`), the key file and, for a new VM, the image
-   and its terms. A stop here changes nothing.
+1. Checks the subnet (it exists, and its VNet is in `azure_location`; `West Europe` and `westeurope` are the same),
+   the key file and, for a new VM, the image (in `azure_location`) and its terms. A stop here changes nothing.
 2. Creates the VM when there is none named `azure_vm_name` in `azure_vm_resource_group` (and that group when it
    is missing): `az vm create` in the subnet with `--public-ip-address ""` and `--nsg ""`, size `azure_vm_size`
    (default `Standard_D2s_v5`), a `azure_vm_os_disk_size_gb` GB `azure_vm_os_disk_sku` OS disk (default 64 GB
    `Premium_LRS`), `azure_vm_security_type` (default `TrustedLaunch`; `Standard` for an image without Trusted
    Launch). PostgreSQL lives on the OS disk. The managed identity is assigned by play 2, as for a VM made by hand.
-   An existing VM is adopted as it is and never changed; the run stops if it is in another subnet, has a public
-   IP, or is not running (it prints `az vm start ...`).
+   An existing VM is adopted as it is and never changed; the run stops if it has more than one network
+   interface, is in another subnet, has a public IP, or is not running (it prints `az vm start ...`).
 3. Trusts the VM's SSH host key without a first-use prompt: it is read through Azure (`az vm run-command` runs
    `cat /etc/ssh/ssh_host_ed25519_key.pub` on the VM) and written to `.cache/known_hosts` in this folder. SSH then
-   reads that file and your own `~/.ssh/known_hosts`, which the playbook never writes. When one of the two
-   already has the key, the run command is not used. (Its first use on a VM adds the RunCommandLinux extension
+   reads that file and your own `~/.ssh/known_hosts`, which the playbook never writes. A VM created in the same
+   run always gets its key this way (its IP may still be listed with the key of an older machine); for an
+   existing VM, the run command is not used when one of the two files already has the key. (Its first use on a VM adds the RunCommandLinux extension
    to it: the one addition the playbook makes to an existing VM.)
 4. Waits for SSH, then checks from the VM that the PostgreSQL repository and the Key Vault answer over HTTPS. If
    not, it stops before installing anything and points at the subnet's outbound path.

@@ -12,6 +12,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -342,9 +343,14 @@ def check_vm_facts(vm, v, facts):
     assert_(facts.get("ansible_host") == vm["privateIp"],
             "ansible_host is {!r}, not the VM's private IP {}".format(facts.get("ansible_host"), vm["privateIp"]))
     assert_(facts.get("olympos_vm_private_ip") == vm["privateIp"], "olympos_vm_private_ip wrong")
-    want = '-o UserKnownHostsFile="{} {}"'.format(v["olympos_known_hosts_file"], v["olympos_user_known_hosts_file"])
-    assert_(want in facts.get("ansible_ssh_common_args", ""),
-            "ansible_ssh_common_args lacks {}: {!r}".format(want, facts.get("ansible_ssh_common_args")))
+    # What ssh itself makes of the arguments, split the way Ansible's ssh connection splits them (shlex).
+    args = shlex.split(facts.get("ansible_ssh_common_args", ""))
+    p = subprocess.run(["ssh", "-G", "-F", "/dev/null"] + args + [vm["privateIp"]], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL)
+    files = [ln.split(" ", 1)[1] for ln in p.stdout.splitlines() if ln.startswith("userknownhostsfile ")]
+    want = " ".join([os.path.expanduser(v["olympos_known_hosts_file"]), os.path.expanduser(v["olympos_user_known_hosts_file"])])
+    assert_(files == [want], "ssh reads the known_hosts files {} from ansible_ssh_common_args {!r}, expected [{!r}] ({})"
+            .format(files, facts.get("ansible_ssh_common_args"), want, p.stderr.strip()))
 
 
 def check_vm_created(state, v, facts, ctx):
@@ -367,6 +373,7 @@ def check_vm_adopted(state, v, facts, ctx):
     before = dict(ctx["initial_state"]["vms"]["{}/{}".format(v["azure_vm_resource_group"], v["azure_vm_name"])])
     after = dict(vm)
     after.pop("runCommandExtension", None)
+    after.pop("runCommandCalls", None)
     assert_(before == after, "the adopted VM was changed: {} -> {}".format(before, after))
     check_vm_facts(vm, v, facts)
 

@@ -24,8 +24,10 @@ VMs (vm.yml): "vnets" maps a VNet resource ID to {"location"}, "subnets" a subne
 "10.20.0"} (its VNet is the ID without "/subnets/<name>"); IDs are matched case-insensitively, as ARM does.
 "images" maps a marketplace URN to {"plan": null | {name, product, publisher}}, "accepted_terms" lists the URNs
 whose terms the owner accepted. A VM in "vms" ("<group>/<name>") may carry "location", "powerState",
-"privateIp", "publicIp", "subnetId", "hostKey"; the ones `vm create` makes have all of them, plus "create" (the
-options it got). `vm create` refuses an existing VM (the real one would redeploy it) and refuses to leave out
+"privateIp", "publicIp", "subnetId", "hostKey", plus "nicCount" (more than one NIC), "secondaryIp" (a second IP
+configuration, listed before the primary one, as ARM does not promise an order) and "hostKeyDelay" (that many run
+commands answer before the VM has its host key); the ones `vm create` makes have the first six, plus "create"
+(the options it got). `vm create` refuses an existing VM (the real one would redeploy it) and refuses to leave out
 `--public-ip-address ""` or `--nsg ""`. `vm run-command invoke` sets "runCommandExtension" on the VM (the real
 one installs the RunCommandLinux extension at its first call).
 
@@ -605,10 +607,13 @@ def c_vm_show(state, opts, argv, sub):
     rg = one(opts, "--resource-group")
     name = one(opts, "--name")
     vm = get_vm(state, opts)
+    nics = [{"id": nic_id(sub, rg, name), "primary": True}] + [
+        {"id": nic_id(sub, rg, name + str(n)), "primary": False} for n in range(2, vm.get("nicCount", 1) + 1)]
+    ips = ([vm["secondaryIp"]] if vm.get("secondaryIp") else []) + [vm.get("privateIp", "10.20.0.4")]
     return {"id": vm_id(sub, rg, name), "name": name, "resourceGroup": rg,
             "location": vm.get("location", "westeurope"), "powerState": vm.get("powerState", "VM running"),
-            "privateIps": vm.get("privateIp", "10.20.0.4"), "publicIps": vm.get("publicIp", ""),
-            "networkProfile": {"networkInterfaces": [{"id": nic_id(sub, rg, name)}]}}
+            "privateIps": ",".join(ips), "publicIps": vm.get("publicIp", ""),
+            "networkProfile": {"networkInterfaces": nics}}
 
 
 def c_nic_show(state, opts, argv, sub):
@@ -618,9 +623,12 @@ def c_nic_show(state, opts, argv, sub):
         if nic_id(sub, rg, name).lower() == ident.lower():
             public = ({"id": "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/publicIPAddresses/"
                              "{}PublicIP".format(sub, rg, name)} if vm.get("publicIp") else None)
-            return {"id": nic_id(sub, rg, name), "ipConfigurations": [{
-                "name": "ipconfig" + name, "privateIPAddress": vm.get("privateIp", "10.20.0.4"),
-                "subnet": {"id": vm.get("subnetId", "")}, "publicIPAddress": public}]}
+            primary = {"name": "ipconfig" + name, "primary": True, "privateIPAddress": vm.get("privateIp", "10.20.0.4"),
+                       "subnet": {"id": vm.get("subnetId", "")}, "publicIPAddress": public}
+            secondary = ([{"name": "ipconfig2", "primary": False, "privateIPAddress": vm["secondaryIp"],
+                           "subnet": {"id": vm.get("subnetId", "")}, "publicIPAddress": None}]
+                         if vm.get("secondaryIp") else [])
+            return {"id": nic_id(sub, rg, name), "ipConfigurations": secondary + [primary]}
     raise arm_not_found("ResourceNotFound", "The Resource 'Microsoft.Network/networkInterfaces/{}' was not found."
                         .format(ident.rsplit("/", 1)[-1]))
 
@@ -648,6 +656,8 @@ def c_vnet_show(state, opts, argv, sub):
 
 def c_image_show(state, opts, argv, sub):
     urn = one(opts, "--urn")
+    if one(opts, "--location", required=False) is None:
+        raise AzError("fake az: vm.yml asks for the image in azure_location (--location)", 2)
     key, img = find_ci(state.get("images"), urn)
     if img is None:
         raise AzError("(ImageNotFound) The platform image '{}' is not available.".format(urn), 1)
@@ -679,7 +689,7 @@ def c_vm_create(state, opts, argv, sub):
         raise arm_not_found("NotFound", "Resource {} not found.".format(one(opts, "--subnet")))
     loc = one(opts, "--location")
     _, vnet = find_ci(state.get("vnets"), subnet_key.rsplit("/subnets/", 1)[0])
-    if vnet["location"] != loc:
+    if vnet["location"] != loc.lower().replace(" ", ""):
         raise AzError("(InvalidResourceReference) Resource {} referenced by resource {} was not found. Please make "
                       "sure that the referenced resource exists, and that both resources are in the same region."
                       .format(subnet_key, nic_id(sub, rg, name)), 1)
@@ -715,6 +725,12 @@ def c_run_command(state, opts, argv, sub):
     vm["runCommandExtension"] = True
     if "/etc/ssh/ssh_host_ed25519_key.pub" not in script:
         raise AzError("fake az: vm.yml only reads the ed25519 host key", 2)
+    vm["runCommandCalls"] = vm.get("runCommandCalls", 0) + 1
+    if vm["runCommandCalls"] <= vm.get("hostKeyDelay", 0):
+        # Before the VM has written its host keys: cat finds no file, the command itself still succeeds.
+        return {"value": [{"code": "ProvisioningState/succeeded", "displayStatus": "Provisioning succeeded",
+                           "level": "Info", "message": "Enable succeeded: \n[stdout]\n\n[stderr]\ncat: "
+                           "/etc/ssh/ssh_host_ed25519_key.pub: No such file or directory\n"}]}
     key = vm.get("hostKey", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx")
     return {"value": [{"code": "ProvisioningState/succeeded", "displayStatus": "Provisioning succeeded",
                        "level": "Info", "message": "Enable succeeded: \n[stdout]\n{} root@{}\n\n[stderr]\n".format(
@@ -1021,7 +1037,7 @@ COMMANDS = {
                                      "--zone", "--private-ip-address", "--tags", "--plan-name", "--plan-product",
                                      "--plan-publisher"}),
     ("vm", "run-command", "invoke"): (c_run_command, {"--resource-group", "--name", "--command-id", "--scripts"}),
-    ("vm", "image", "show"): (c_image_show, {"--urn"}),
+    ("vm", "image", "show"): (c_image_show, {"--urn", "--location"}),
     ("vm", "image", "terms", "show"): (c_image_terms_show, {"--urn"}),
     ("network", "nic", "show"): (c_nic_show, {"--ids"}),
     ("network", "vnet", "show"): (c_vnet_show, {"--ids"}),
