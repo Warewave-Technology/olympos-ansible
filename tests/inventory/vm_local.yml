@@ -1,0 +1,11 @@
+---
+# Inventory of tests/vm_cases.json: the one Olympos host runs on the control node itself (ansible_connection:
+# local), so vm.yml's wait for SSH succeeds at once and nothing leaves this machine. ansible_host is left unset, as
+# in a real inventory with azure_vm_create: true.
+all:
+  children:
+    olympos:
+      hosts:
+        olympos-vm:
+          ansible_connection: local
+          ansible_python_interpreter: "{{ ansible_playbook_python }}"

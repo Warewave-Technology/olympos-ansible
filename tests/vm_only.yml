@@ -1,0 +1,23 @@
+---
+# Runs only vm.yml (the VM play of site.yml and recover.yml) for tests/run_azure_cases.sh --cases
+# tests/vm_cases.json, with the fake az first on PATH and the host on ansible_connection: local
+# (tests/inventory/vm_local.yml). With azure_only_facts_file set, the facts vm.yml produces are written there.
+- name: Create or adopt the Azure VM
+  ansible.builtin.import_playbook: ../vm.yml
+
+- name: Write the facts vm.yml produced
+  hosts: olympos
+  gather_facts: false
+  tasks:
+    - name: Write the facts vm.yml produced
+      ansible.builtin.copy:
+        content: >-
+          {{ {'ansible_host': ansible_host | default(''),
+              'ansible_ssh_common_args': ansible_ssh_common_args | default(''),
+              'olympos_vm_private_ip': olympos_vm_private_ip | default('')} | to_nice_json }}
+        dest: "{{ azure_only_facts_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      check_mode: false
+      changed_when: false  # test plumbing, not a change vm.yml made
+      when: azure_only_facts_file is defined

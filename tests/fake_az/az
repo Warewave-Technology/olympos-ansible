@@ -20,6 +20,15 @@ Storage (recover.yml): the state key "storage_accounts" maps an account to {"con
 {<blob name>: {"file": <path of the content on disk>}}}}; "denied": true answers like an account where the
 signed-in user has no Storage Blob Data role. Only --auth-mode login is accepted (the owner's own session).
 
+VMs (vm.yml): "vnets" maps a VNet resource ID to {"location"}, "subnets" a subnet resource ID to {"prefix":
+"10.20.0"} (its VNet is the ID without "/subnets/<name>"); IDs are matched case-insensitively, as ARM does.
+"images" maps a marketplace URN to {"plan": null | {name, product, publisher}}, "accepted_terms" lists the URNs
+whose terms the owner accepted. A VM in "vms" ("<group>/<name>") may carry "location", "powerState",
+"privateIp", "publicIp", "subnetId", "hostKey"; the ones `vm create` makes have all of them, plus "create" (the
+options it got). `vm create` refuses an existing VM (the real one would redeploy it) and refuses to leave out
+`--public-ip-address ""` or `--nsg ""`. `vm run-command invoke` sets "runCommandExtension" on the VM (the real
+one installs the RunCommandLinux extension at its first call).
+
 Errors and exit codes follow the real CLI (azure-cli 2.71, read from its source): az prints
 "ERROR: <message>" on stderr; a 404 from ARM or Key Vault exits 3 with "(<Code>) <message>";
 `az keyvault show --name` without --resource-group exits 1 with "The Vault '<name>' not found within
@@ -573,6 +582,145 @@ def c_vm_identity_assign(state, opts, argv, sub):
     return {"systemAssignedIdentity": "", "userAssignedIdentities": out["userAssignedIdentities"]}
 
 
+def vm_id(sub, rg, name):
+    return "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{}".format(sub, rg, name)
+
+
+def nic_id(sub, rg, name):
+    return "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/networkInterfaces/{}VMNic".format(
+        sub, rg, name)
+
+
+def find_ci(mapping, key):
+    """(stored key, value) of a resource ID or URN, matched case-insensitively; (None, None) when absent."""
+    for k, v in (mapping or {}).items():
+        if k.lower() == (key or "").lower():
+            return k, v
+    return None, None
+
+
+def c_vm_show(state, opts, argv, sub):
+    if not flag(opts, "--show-details"):
+        raise AzError("fake az: vm.yml reads the VM with --show-details", 2)
+    rg = one(opts, "--resource-group")
+    name = one(opts, "--name")
+    vm = get_vm(state, opts)
+    return {"id": vm_id(sub, rg, name), "name": name, "resourceGroup": rg,
+            "location": vm.get("location", "westeurope"), "powerState": vm.get("powerState", "VM running"),
+            "privateIps": vm.get("privateIp", "10.20.0.4"), "publicIps": vm.get("publicIp", ""),
+            "networkProfile": {"networkInterfaces": [{"id": nic_id(sub, rg, name)}]}}
+
+
+def c_nic_show(state, opts, argv, sub):
+    ident = one(opts, "--ids")
+    for key, vm in state.get("vms", {}).items():
+        rg, name = key.split("/")
+        if nic_id(sub, rg, name).lower() == ident.lower():
+            public = ({"id": "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/publicIPAddresses/"
+                             "{}PublicIP".format(sub, rg, name)} if vm.get("publicIp") else None)
+            return {"id": nic_id(sub, rg, name), "ipConfigurations": [{
+                "name": "ipconfig" + name, "privateIPAddress": vm.get("privateIp", "10.20.0.4"),
+                "subnet": {"id": vm.get("subnetId", "")}, "publicIPAddress": public}]}
+    raise arm_not_found("ResourceNotFound", "The Resource 'Microsoft.Network/networkInterfaces/{}' was not found."
+                        .format(ident.rsplit("/", 1)[-1]))
+
+
+def c_subnet_show(state, opts, argv, sub):
+    ident = one(opts, "--ids")
+    key, subnet = find_ci(state.get("subnets"), ident)
+    if subnet is None:
+        vnet_key, _ = find_ci(state.get("vnets"), ident.rsplit("/subnets/", 1)[0])
+        if vnet_key is None:
+            raise arm_not_found("ResourceNotFound", "The Resource 'Microsoft.Network/virtualNetworks/{}' was not "
+                                "found.".format(ident.rsplit("/subnets/", 1)[0].rsplit("/", 1)[-1]))
+        raise arm_not_found("NotFound", "Resource {} not found.".format(ident))
+    return {"id": key, "name": key.rsplit("/", 1)[1], "addressPrefix": subnet.get("prefix", "10.20.0") + ".0/24"}
+
+
+def c_vnet_show(state, opts, argv, sub):
+    ident = one(opts, "--ids")
+    key, vnet = find_ci(state.get("vnets"), ident)
+    if vnet is None:
+        raise arm_not_found("ResourceNotFound", "The Resource 'Microsoft.Network/virtualNetworks/{}' was not found."
+                            .format(ident.rsplit("/", 1)[-1]))
+    return {"id": key, "name": key.rsplit("/", 1)[1], "location": vnet["location"]}
+
+
+def c_image_show(state, opts, argv, sub):
+    urn = one(opts, "--urn")
+    key, img = find_ci(state.get("images"), urn)
+    if img is None:
+        raise AzError("(ImageNotFound) The platform image '{}' is not available.".format(urn), 1)
+    return {"name": key.split(":")[3], "plan": img.get("plan")}
+
+
+def c_image_terms_show(state, opts, argv, sub):
+    urn = one(opts, "--urn")
+    return {"accepted": urn.lower() in [u.lower() for u in state.get("accepted_terms", [])]}
+
+
+def c_vm_create(state, opts, argv, sub):
+    rg = one(opts, "--resource-group")
+    name = one(opts, "--name")
+    if rg not in state.get("resource_groups", {}):
+        raise arm_not_found("ResourceGroupNotFound", "Resource group '{}' could not be found.".format(rg))
+    if rg + "/" + name in state.get("vms", {}):
+        raise AzError("fake az: vm create on an existing VM redeploys it; vm.yml must adopt it instead", 2)
+    for opt in ("--public-ip-address", "--nsg"):
+        if opts.get(opt) != [""]:
+            raise AzError("fake az: vm.yml must pass {} \"\" (got {!r})".format(opt, opts.get(opt)), 2)
+    if one(opts, "--authentication-type") != "ssh":
+        raise AzError("fake az: vm.yml must pass --authentication-type ssh", 2)
+    key_path = one(opts, "--ssh-key-values")
+    if not os.path.isfile(key_path):
+        raise AzError("An RSA key file or key value must be supplied to SSH Key Value. ({})".format(key_path), 1)
+    subnet_key, subnet = find_ci(state.get("subnets"), one(opts, "--subnet"))
+    if subnet is None:
+        raise arm_not_found("NotFound", "Resource {} not found.".format(one(opts, "--subnet")))
+    loc = one(opts, "--location")
+    _, vnet = find_ci(state.get("vnets"), subnet_key.rsplit("/subnets/", 1)[0])
+    if vnet["location"] != loc:
+        raise AzError("(InvalidResourceReference) Resource {} referenced by resource {} was not found. Please make "
+                      "sure that the referenced resource exists, and that both resources are in the same region."
+                      .format(subnet_key, nic_id(sub, rg, name)), 1)
+    image = one(opts, "--image")
+    if not image.startswith("/"):
+        _, img = find_ci(state.get("images"), image)
+        if img is None:
+            raise AzError("(ImageNotFound) The platform image '{}' is not available.".format(image), 1)
+        if img.get("plan") and image.lower() not in [u.lower() for u in state.get("accepted_terms", [])]:
+            raise AzError("(ResourcePurchaseValidationFailed) User failed validation to purchase resources. "
+                          "Error message: 'You have not accepted the legal terms on this subscription'", 1)
+    prefix = subnet.get("prefix", "10.20.0")
+    used = {vm.get("privateIp") for vm in state.get("vms", {}).values()}
+    ip = one(opts, "--private-ip-address", required=False)
+    if ip is None:
+        ip = next("{}.{}".format(prefix, n) for n in range(4, 255) if "{}.{}".format(prefix, n) not in used)
+    state.setdefault("vms", {})[rg + "/" + name] = {
+        "userAssignedIdentities": [], "location": loc, "powerState": "VM running", "privateIp": ip, "publicIp": "",
+        "subnetId": subnet_key,
+        "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA" + hashlib.sha256((rg + name).encode()).hexdigest()[:42],
+        "create": {k: v for k, v in opts.items() if k not in GLOBAL_OPTS}}
+    return {"id": vm_id(sub, rg, name), "location": loc, "powerState": "VM running", "privateIpAddress": ip,
+            "publicIpAddress": "", "resourceGroup": rg, "fqdns": "", "macAddress": "00-0D-3A-00-00-01"}
+
+
+def c_run_command(state, opts, argv, sub):
+    vm = get_vm(state, opts)
+    if one(opts, "--command-id") != "RunShellScript":
+        raise AzError("fake az: vm.yml runs RunShellScript", 2)
+    script = " ".join(opts.get("--scripts") or [])
+    if vm.get("powerState", "VM running") != "VM running":
+        raise AzError("(OperationNotAllowed) Operation 'RunCommand' is not allowed since the VM is deallocated.", 1)
+    vm["runCommandExtension"] = True
+    if "/etc/ssh/ssh_host_ed25519_key.pub" not in script:
+        raise AzError("fake az: vm.yml only reads the ed25519 host key", 2)
+    key = vm.get("hostKey", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx")
+    return {"value": [{"code": "ProvisioningState/succeeded", "displayStatus": "Provisioning succeeded",
+                       "level": "Info", "message": "Enable succeeded: \n[stdout]\n{} root@{}\n\n[stderr]\n".format(
+                           key, one(opts, "--name"))}]}
+
+
 def c_app_list(state, opts, argv, sub):
     name = one(opts, "--display-name", required=False)
     app_id = one(opts, "--app-id", required=False)
@@ -866,6 +1014,18 @@ COMMANDS = {
     ("identity", "create"): (c_identity_create, {"--resource-group", "--name", "--location"}),
     ("vm", "identity", "show"): (c_vm_identity_show, {"--resource-group", "--name"}),
     ("vm", "identity", "assign"): (c_vm_identity_assign, {"--resource-group", "--name", "--identities"}),
+    ("vm", "show"): (c_vm_show, {"--resource-group", "--name", "--show-details"}),
+    ("vm", "create"): (c_vm_create, {"--resource-group", "--name", "--location", "--image", "--size", "--subnet",
+                                     "--public-ip-address", "--nsg", "--admin-username", "--authentication-type",
+                                     "--ssh-key-values", "--os-disk-size-gb", "--storage-sku", "--security-type",
+                                     "--zone", "--private-ip-address", "--tags", "--plan-name", "--plan-product",
+                                     "--plan-publisher"}),
+    ("vm", "run-command", "invoke"): (c_run_command, {"--resource-group", "--name", "--command-id", "--scripts"}),
+    ("vm", "image", "show"): (c_image_show, {"--urn"}),
+    ("vm", "image", "terms", "show"): (c_image_terms_show, {"--urn"}),
+    ("network", "nic", "show"): (c_nic_show, {"--ids"}),
+    ("network", "vnet", "show"): (c_vnet_show, {"--ids"}),
+    ("network", "vnet", "subnet", "show"): (c_subnet_show, {"--ids"}),
     ("ad", "app", "list"): (c_app_list, {"--display-name", "--app-id"}),
     ("ad", "app", "create"): (c_app_create, {"--display-name", "--sign-in-audience"}),
     ("ad", "app", "update"): (c_app_update, {"--id", "--web-redirect-uris", "--enable-id-token-issuance"}),

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs the azure role against the fake az for every case in tests/azure_cases.json, or the recover roles for
-every case in tests/recover_cases.json (--cases).
+every case in tests/recover_cases.json, or vm.yml for every case in tests/vm_cases.json (--cases).
 
 Started by tests/run_azure_cases.sh (which puts tests/fake_az first on PATH). Python 3 standard library
 only. Usage: tests/run_azure_cases.sh [--cases tests/recover_cases.json] [--keep] [case-name ...]
@@ -34,7 +34,7 @@ WRITE_COMMANDS = {
     ("role", "assignment", "create"), ("identity", "create"), ("vm", "identity", "assign"),
     ("ad", "app", "create"), ("ad", "app", "update"), ("ad", "app", "permission", "add"),
     ("ad", "app", "permission", "admin-consent"), ("ad", "app", "credential", "reset"),
-    ("ad", "sp", "create"), ("ad", "sp", "update"),
+    ("ad", "sp", "create"), ("ad", "sp", "update"), ("vm", "create"), ("vm", "run-command", "invoke"),
 }
 
 
@@ -324,7 +324,64 @@ def check_world_unchanged(state, v, facts, ctx):
     assert_(before == after, "the Azure state changed beyond the VM's identities")
 
 
+def the_vm(state, v):
+    vm = state["vms"].get("{}/{}".format(v["azure_vm_resource_group"], v["azure_vm_name"]))
+    assert_(vm is not None, "the VM is not in the fake state")
+    return vm
+
+
+def known_host(path, ip):
+    """The key lines ssh-keygen finds for ip in a known_hosts file ([] when none)."""
+    if not os.path.exists(path):
+        return []
+    p = subprocess.run(["ssh-keygen", "-F", ip, "-f", path], capture_output=True, text=True)
+    return [ln for ln in p.stdout.splitlines() if ln and not ln.startswith("#")]
+
+
+def check_vm_facts(vm, v, facts):
+    assert_(facts.get("ansible_host") == vm["privateIp"],
+            "ansible_host is {!r}, not the VM's private IP {}".format(facts.get("ansible_host"), vm["privateIp"]))
+    assert_(facts.get("olympos_vm_private_ip") == vm["privateIp"], "olympos_vm_private_ip wrong")
+    want = '-o UserKnownHostsFile="{} {}"'.format(v["olympos_known_hosts_file"], v["olympos_user_known_hosts_file"])
+    assert_(want in facts.get("ansible_ssh_common_args", ""),
+            "ansible_ssh_common_args lacks {}: {!r}".format(want, facts.get("ansible_ssh_common_args")))
+
+
+def check_vm_created(state, v, facts, ctx):
+    vm = the_vm(state, v)
+    c = vm["create"]
+    want = {"--subnet": [v["azure_vm_subnet_id"]], "--image": [v["azure_vm_image"]], "--location": [v["azure_location"]],
+            "--size": ["Standard_D2s_v5"], "--admin-username": [v["ansible_user"]],
+            "--ssh-key-values": [v["azure_vm_ssh_public_key_path"]], "--os-disk-size-gb": ["64"],
+            "--storage-sku": ["Premium_LRS"], "--security-type": ["TrustedLaunch"],
+            "--public-ip-address": [""], "--nsg": [""], "--authentication-type": ["ssh"]}
+    for k, val in want.items():
+        assert_(c.get(k) == val, "vm create {} = {!r}, expected {!r}".format(k, c.get(k), val))
+    assert_(not vm["userAssignedIdentities"], "the VM got an identity at create (play 2 assigns it)")
+    check_vm_facts(vm, v, facts)
+    check_known_host_written(state, v, facts, ctx)
+
+
+def check_vm_adopted(state, v, facts, ctx):
+    vm = the_vm(state, v)
+    before = dict(ctx["initial_state"]["vms"]["{}/{}".format(v["azure_vm_resource_group"], v["azure_vm_name"])])
+    after = dict(vm)
+    after.pop("runCommandExtension", None)
+    assert_(before == after, "the adopted VM was changed: {} -> {}".format(before, after))
+    check_vm_facts(vm, v, facts)
+
+
+def check_known_host_written(state, v, facts, ctx):
+    vm = the_vm(state, v)
+    lines = known_host(v["olympos_known_hosts_file"], vm["privateIp"])
+    assert_(len(lines) == 1 and lines[0].split(None, 1)[1] == vm["hostKey"],
+            "{} does not hold the VM's host key for {}: {}".format(v["olympos_known_hosts_file"], vm["privateIp"], lines))
+
+
 CHECKS = {
+    "vm_created": check_vm_created,
+    "vm_adopted": check_vm_adopted,
+    "known_host_written": check_known_host_written,
     "dump_matches_choice": check_dump_matches_choice,
     "world_unchanged": check_world_unchanged,
     "client_secret_reused": check_client_secret_reused,
@@ -413,7 +470,7 @@ def substitute(obj, repl):
     return obj
 
 
-def run_playbook(tmp, run_no, variables, env_extra, check_mode, state_path, playbook):
+def run_playbook(tmp, run_no, variables, env_extra, check_mode, state_path, playbook, inventory=None):
     log_path = os.path.join(tmp, "az-{}.log".format(run_no))
     facts_path = os.path.join(tmp, "facts-{}.json".format(run_no))
     vars_path = os.path.join(tmp, "vars-{}.json".format(run_no))
@@ -424,10 +481,11 @@ def run_playbook(tmp, run_no, variables, env_extra, check_mode, state_path, play
                ANSIBLE_FORCE_COLOR="0", ANSIBLE_RETRY_FILES_ENABLED="0")
     env.pop("FAKE_AZ_FAIL", None)
     env.update(env_extra)
-    cmd = ["ansible-playbook", playbook, "-e", "@" + vars_path]
+    cmd = ["ansible-playbook", playbook, "-e", "@" + vars_path] + (["-i", inventory] if inventory else [])
     if check_mode:
         cmd.append("--check")
-    p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
+    # No terminal: a pause (vm.yml's DNS wait) must not wait for a key press.
+    p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     output = p.stdout + p.stderr
     facts = json.load(open(facts_path)) if os.path.exists(facts_path) else {}
     return p.returncode, output, read_log(log_path), facts
@@ -536,6 +594,9 @@ def run_case(case, base_vars, base_state, keep, doc):
         repl["@CERT_PEM@"] = pem
         ctx["cert_thumbprint"] = thumb
         ctx["extra_secrets"] = key_chunks  # pieces of the private key must never show up anywhere
+    for rel, content in dict(doc.get("files", {}), **case.get("files", {})).items():
+        with open(os.path.join(tmp, rel), "w") as f:
+            f.write(substitute(content, repl))
     state = copy.deepcopy(base_state)
     state.update(copy.deepcopy(case.get("state", {})))
     make_backups(tmp, case.get("backups", doc.get("base_backups", [])), doc.get("locations", {}), state, ctx)
@@ -560,7 +621,7 @@ def run_case(case, base_vars, base_state, keep, doc):
                 json.dump(state, f, indent=2)
         playbook = run.get("playbook", doc.get("playbook", "tests/azure_only.yml"))
         rc, output, log, facts = run_playbook(tmp, i, v, run.get("env", {}), run.get("check_mode", False),
-                                              state_path, playbook)
+                                              state_path, playbook, doc.get("inventory"))
         with open(os.path.join(tmp, "output-{}.txt".format(i)), "w") as f:
             f.write(output)
         state = json.load(open(state_path))
