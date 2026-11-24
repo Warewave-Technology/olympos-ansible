@@ -1,9 +1,11 @@
 ---
 # The first SSH connection to the VM without trusting its key blindly (ansible.cfg: host_key_checking = True).
-# The key is looked up in olympos_known_hosts_file (the repo's .cache, ignored by git), then in the owner's own
-# known_hosts file, which is only read. Only when neither has it is it read through Azure, an authenticated
-# channel: az vm run-command runs `cat` on the VM (its first call adds the RunCommandLinux extension, the one
-# thing this play may add to an existing VM) and the key is written to olympos_known_hosts_file.
+# For an adopted VM the key is looked up in olympos_known_hosts_file (the repo's .cache, ignored by git), then in
+# the owner's own known_hosts file, which is only read. A VM created in this run is never looked up: its IP may
+# still be listed with the key of an older machine (the first VM of a subnet always gets .4). When the VM is new,
+# or neither file has its key, the key is read through Azure, an authenticated channel: az vm run-command runs
+# `cat` on the VM (its first call adds the RunCommandLinux extension, the one thing this play may add to an
+# existing VM) and the key is written to olympos_known_hosts_file.
 - name: Look for the VM's host key in the known_hosts files
   ansible.builtin.command:
     argv: [ssh-keygen, -F, "{{ olympos_vm_private_ip }}", -f, "{{ item | expanduser }}"]
@@ -14,12 +16,13 @@
   changed_when: false
   check_mode: false
   failed_when: false
+  when: olympos_vm_exists
 
 - name: Record whether the host key is known
   ansible.builtin.set_fact:
     olympos_vm_host_key_known: >-
-      {{ olympos_vm_known_host.results | selectattr('rc', 'equalto', 0) | map(attribute='stdout')
-         | select('search', '(?m)^[^#]') | list | length > 0 }}
+      {{ olympos_vm_exists and olympos_vm_known_host.results | selectattr('rc', 'defined') | selectattr('rc', 'equalto', 0)
+         | map(attribute='stdout') | select('search', '(?m)^[^#]') | list | length > 0 }}
 
 - name: Stop in check mode when the host key is not known
   ansible.builtin.fail:
@@ -72,7 +75,9 @@
     state: present
   when: not olympos_vm_host_key_known
 
-# Both files: the repo's first, then the owner's own. Whatever the inventory already passes to ssh is kept.
+# Both files: the repo's first, then the owner's own. ssh accepts the host when any listed file has its key, so an
+# older key for the same IP in the owner's file does no harm once the repo's file has the right one (known_hosts
+# above replaces an older entry there). Whatever the inventory already passes to ssh is kept.
 - name: Let SSH use the known_hosts files
   ansible.builtin.set_fact:
     ansible_ssh_common_args: >-

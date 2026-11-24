@@ -127,6 +127,37 @@
    ]
   },
   {
+   "name": "fresh-stale-known-host",
+   "files": {
+    "user_known_hosts": "10.20.0.4 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx\n",
+    "known_hosts": "10.20.0.4 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx\n"
+   },
+   "expect": {
+    "ok": true,
+    "log": [
+     "vm create",
+     "vm run-command invoke"
+    ],
+    "checks": [
+     "vm_created"
+    ]
+   },
+   "then": [
+    {
+     "expect": {
+      "ok": true,
+      "no_writes": true,
+      "output": [
+       "changed=0"
+      ],
+      "checks": [
+       "vm_created"
+      ]
+     }
+    }
+   ]
+  },
+  {
    "name": "adopt-existing",
    "state": {
     "resource_groups": {
