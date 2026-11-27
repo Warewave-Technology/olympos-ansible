@@ -150,10 +150,16 @@ PY
   docker rm -f "$container" >/dev/null 2>&1 || true
   docker run -d --name "$container" --privileged --cgroupns=host \
     -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock "$image" >/dev/null
-  # "degraded" is fine for a container; wait only until systemd finished starting up.
+  # "degraded" is fine for a container; wait only until systemd finished starting up. --wait alone can return
+  # while systemd is still "initializing" (an exec right after docker run), so ask again, for at most 60 s.
   vm systemctl is-system-running --wait >/dev/null 2>&1 || true
+  n=0
   state="$(vm systemctl is-system-running 2>/dev/null || true)"
-  [ "$state" = running ] || [ "$state" = degraded ] || { fail "systemd state is '$state'"; require; }
+  while [ "$state" != running ] && [ "$state" != degraded ] && [ $n -lt 60 ]; do
+    sleep 1; n=$((n + 1))
+    state="$(vm systemctl is-system-running 2>/dev/null || true)"
+  done
+  [ "$state" = running ] || [ "$state" = degraded ] || { fail "systemd state is '$state' after 60 s"; require; }
 
   # 1. rc.4, stops at check-config
   say "[$distro 1] v0.1.0-rc.4, check-config stops the run"

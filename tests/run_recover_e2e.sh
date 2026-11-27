@@ -124,6 +124,14 @@ start_vm() { # start_vm <container>
   docker run -d --name "$1" --privileged --cgroupns=host \
     -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock "$image" >/dev/null
   on "$1" systemctl is-system-running --wait >/dev/null 2>&1 || true
+  # --wait alone can return while systemd is still "initializing"; ask again, for at most 60 s.
+  local n=0 state
+  state="$(on "$1" systemctl is-system-running 2>/dev/null || true)"
+  while [ "$state" != running ] && [ "$state" != degraded ]; do
+    [ $n -ge 60 ] && { echo "systemd in $1 is '$state' after 60 s" >&2; return 1; }
+    sleep 1; n=$((n + 1))
+    state="$(on "$1" systemctl is-system-running 2>/dev/null || true)"
+  done
 }
 
 wait_for_goose() { # wait_for_goose <container>: the service migrated the database olympos
