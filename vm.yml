@@ -4,11 +4,25 @@
 # as read through Azure, checks that the VM reaches the internet, and waits until DNS points at it
 # (README › Create the VM). Without azure_vm_create it does nothing: ansible_host comes from the inventory.
 # Tagged always: every later play needs the VM's address.
+#
+# Before anything else, also without azure_vm_create: the run stops unless Ansible read this repository's
+# ansible.cfg. Ansible reads it only from the current directory (or ANSIBLE_CONFIG); without it there is no
+# pipelining (become_user postgres/olympos then leaves ~/.ansible/tmp behind), no quiet interpreter discovery
+# and no YAML results.
 - name: Create or adopt the Azure VM
   hosts: olympos
   gather_facts: false
   become: false
   tags: [always]
+  pre_tasks:
+    - name: Stop unless this repository's ansible.cfg is in use
+      ansible.builtin.assert:
+        that: (ansible_config_file | default('', true) | realpath) == (playbook_dir ~ '/ansible.cfg') | realpath
+        fail_msg: >-
+          Ansible did not read {{ playbook_dir }}/ansible.cfg (it read {{ ansible_config_file | default('', true)
+          or 'no config file' }}): it reads ansible.cfg only from the current directory. Run the playbook from
+          {{ playbook_dir }} (cd {{ playbook_dir | quote }}), or set ANSIBLE_CONFIG={{ (playbook_dir ~ '/ansible.cfg') | quote }}.
+        quiet: true
   roles:
     - role: vm
       when: azure_vm_create | default(false) | bool

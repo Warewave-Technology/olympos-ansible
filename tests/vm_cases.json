@@ -812,6 +812,46 @@
      "ansible_ssh_common_args": ""
     }
    }
+  },
+  {
+   "name": "ansible-cfg-not-read",
+   "files": {
+    "other.cfg": "[defaults]\n"
+   },
+   "env": {
+    "ANSIBLE_CONFIG": "@TMP@/other.cfg"
+   },
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "did not read",
+     "/ansible.cfg",
+     "ANSIBLE_CONFIG="
+    ],
+    "log_not": [
+     "vm"
+    ]
+   }
+  },
+  {
+   "name": "ansible-cfg-not-read-create-off",
+   "vars": {
+    "azure_vm_create": false
+   },
+   "files": {
+    "other.cfg": "[defaults]\n"
+   },
+   "env": {
+    "ANSIBLE_CONFIG": "@TMP@/other.cfg"
+   },
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "did not read"
+    ]
+   }
   }
  ]
 }

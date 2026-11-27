@@ -627,7 +627,7 @@ def run_case(case, base_vars, base_state, keep, doc):
             with open(state_path, "w") as f:
                 json.dump(state, f, indent=2)
         playbook = run.get("playbook", doc.get("playbook", "tests/azure_only.yml"))
-        rc, output, log, facts = run_playbook(tmp, i, v, run.get("env", {}), run.get("check_mode", False),
+        rc, output, log, facts = run_playbook(tmp, i, v, substitute(run.get("env", {}), repl), run.get("check_mode", False),
                                               state_path, playbook, doc.get("inventory"))
         with open(os.path.join(tmp, "output-{}.txt".format(i)), "w") as f:
             f.write(output)

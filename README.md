@@ -55,6 +55,15 @@ $EDITOR inventory/prod.yml                    # every variable is commented
 ansible-playbook -i inventory/prod.yml site.yml
 ```
 
+Run it from this folder: Ansible reads `ansible.cfg` (pipelining, interpreter discovery, YAML output) only from
+the current directory. From anywhere else, point `ANSIBLE_CONFIG` at it:
+
+```sh
+ANSIBLE_CONFIG=~/olympos-ansible/ansible.cfg ansible-playbook -i ~/olympos-ansible/inventory/prod.yml ~/olympos-ansible/site.yml
+```
+
+Otherwise `site.yml`, `recover.yml` and `vm.yml` stop at the first task and say so.
+
 The inventory has one group, `olympos`, with one VM. Two parts run on their own with tags: `--tags release`
 (download and verify only) and `--tags azure` (the Azure resources only). The facts play always runs. There is
 no `--tags server`: the server play needs the facts of the earlier plays and values they produce (the identity,
