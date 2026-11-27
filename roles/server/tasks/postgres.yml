@@ -42,7 +42,7 @@
     # same way. Every package from the repository afterwards is checked against that key.
     - name: Install the PGDG repository package
       ansible.builtin.dnf:
-        name: "https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-{{ ansible_architecture }}/pgdg-redhat-repo-latest.noarch.rpm"
+        name: "https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-{{ ansible_facts['architecture'] }}/pgdg-redhat-repo-latest.noarch.rpm"
         state: present
         disable_gpg_check: true
 

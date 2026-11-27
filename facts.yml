@@ -10,18 +10,18 @@
     - name: Stop on an unsupported CPU architecture or OS family
       ansible.builtin.assert:
         that:
-          - ansible_architecture in ['x86_64', 'aarch64']
-          - ansible_os_family in ['Debian', 'RedHat']
+          - ansible_facts['architecture'] in ['x86_64', 'aarch64']
+          - ansible_facts['os_family'] in ['Debian', 'RedHat']
         fail_msg: >-
-          Unsupported VM: architecture {{ ansible_architecture }}, OS family {{ ansible_os_family }}.
+          Unsupported VM: architecture {{ ansible_facts['architecture'] }}, OS family {{ ansible_facts['os_family'] }}.
           Supported are x86_64 and aarch64 on the Debian family (Ubuntu 22.04/24.04, Debian 12)
           and the RedHat family (Rocky/Alma 9).
         quiet: true
 
     - name: Map the CPU architecture to the release asset architecture
       ansible.builtin.set_fact:
-        olympos_vm_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_architecture] }}"
-        olympos_vm_family: "{{ ansible_os_family | lower }}"
+        olympos_vm_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts['architecture']] }}"
+        olympos_vm_family: "{{ ansible_facts['os_family'] | lower }}"
 
     - name: Read the installed olympos-server version (Debian family)
       ansible.builtin.command: dpkg-query -W -f='${Version}' olympos-server
