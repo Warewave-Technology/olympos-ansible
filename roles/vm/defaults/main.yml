@@ -26,10 +26,10 @@ azure_vm_dns_wait: true
 # only read, never written.
 olympos_known_hosts_file: "{{ playbook_dir }}/.cache/known_hosts"
 olympos_user_known_hosts_file: ~/.ssh/known_hosts
-# Reached from the VM before anything is installed: the PGDG repository and the Key Vault.
+# Reached from the VM before anything is installed: the PGDG repository. Not the Key Vault: on a first run it is
+# created only by the azure play, after this one; the server role checks it (roles/server/tasks/vault_reach.yml).
 olympos_vm_outbound_urls:
   - https://download.postgresql.org/pub/repos/
-  - "https://{{ azure_key_vault_name }}.vault.azure.net/"
 # Seconds to wait for SSH and Python on a new VM.
 olympos_vm_ssh_timeout: 600
 

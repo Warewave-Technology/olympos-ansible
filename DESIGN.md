@@ -221,9 +221,12 @@ from nothing to a server answering `/readyz`, the VM included. Azure only (the e
   what the inventory already has); each path is quoted, so a path with spaces works (OpenSSH 8.7 or newer). The owner's `~/.ssh/known_hosts` is never
   written. The run command is called only when `.cache/known_hosts` has no entry for that IP.
 - Then `wait_for_connection` (SSH and Python up), and an outbound check from the VM (my call): HTTPS to the PGDG
-  repository and to the Key Vault endpoint (`https://<vault>.vault.azure.net`, any HTTP status counts as
-  reachable). A failure stops the run before anything is installed, naming the URL and pointing at the subnet's
-  outbound path (NAT gateway).
+  repository (any HTTP status counts as reachable). A failure stops the run before anything is installed, naming
+  the URL and pointing at the subnet's outbound path (NAT gateway).
+- The Key Vault endpoint (the vault's `vaultUri`, `https://<vault>.vault.azure.net/`) is checked the same way, but
+  by the server role (`tasks/vault_reach.yml`) before PostgreSQL and the package: on a first run the vault exists
+  only after the azure play, so its name does not resolve yet while vm.yml runs (owner's report). Only with
+  `azure_vm_create`, and skipped with `olympos_skip_check_config` (a vault that is not reachable yet).
 - **firewalld** (server role, every VM): when `systemctl is-active firewalld` says active, open
   `<olympos_ui_port>/tcp` and `8443/tcp` permanently and immediately (`ansible.posix.firewalld`). Inactive or
   missing firewalld: nothing.

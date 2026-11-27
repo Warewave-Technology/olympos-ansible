@@ -128,8 +128,9 @@ yours instead. Then run `site.yml` as usual. Play 0:
    run always gets its key this way (its IP may still be listed with the key of an older machine); for an
    existing VM, the run command is not used when one of the two files already has the key. (Its first use on a VM adds the RunCommandLinux extension
    to it: the one addition the playbook makes to an existing VM.)
-4. Waits for SSH, then checks from the VM that the PostgreSQL repository and the Key Vault answer over HTTPS. If
-   not, it stops before installing anything and points at the subnet's outbound path.
+4. Waits for SSH, then checks from the VM that the PostgreSQL repository answers over HTTPS. If not, it stops
+   before installing anything and points at the subnet's outbound path. The Key Vault is checked the same way
+   later, by the server play: on a first run it exists only once the azure play has created it.
 5. Waits for DNS. When the names of `olympos_public_url` and `olympos_gateway_url` already resolve to the VM's
    private IP on this machine, it goes on. Otherwise it prints the IP and the names and waits:
 
@@ -159,6 +160,7 @@ python3 -m unittest tests/test_filters.py                         # filters (ass
 tests/run_azure_cases.sh                                           # the azure role, ~20 cases
 tests/run_azure_cases.sh --cases tests/recover_cases.json          # recover_azure and recover_backup
 tests/run_azure_cases.sh --cases tests/vm_cases.json               # vm.yml (create or adopt the VM)
+tests/run_azure_cases.sh --cases tests/server_reach_cases.json     # the server role's Key Vault check
 tests/run_e2e.sh                                                   # site.yml on Ubuntu and Rocky containers
 tests/run_recover_e2e.sh                                           # recover.yml on Ubuntu and Rocky containers
 ```

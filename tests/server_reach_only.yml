@@ -1,0 +1,12 @@
+---
+# Runs only the server role's Key Vault check (roles/server/tasks/vault_reach.yml) for tests/run_azure_cases.sh
+# --cases tests/server_reach_cases.json, on a host with ansible_connection: local (tests/inventory/vm_local.yml).
+- name: Check that the VM reaches the Key Vault
+  hosts: olympos
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Check that the VM reaches the Key Vault
+      ansible.builtin.include_role:
+        name: server
+        tasks_from: vault_reach.yml

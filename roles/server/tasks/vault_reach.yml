@@ -1,0 +1,36 @@
+---
+# A VM that vm.yml created or adopted (azure_vm_create) has no public IP, so the server reaches its Key Vault
+# through the subnet's outbound path (the owner's NAT gateway). The vault exists only after the azure play, so
+# this check runs here and not in vm.yml. Any HTTP answer counts as reachable; only no answer at all stops the
+# run, before anything is installed. Skipped with olympos_skip_check_config, which is for a vault that is not
+# reachable yet.
+- name: Check that the VM reaches the Key Vault
+  when:
+    - azure_vm_create | default(false) | bool
+    - not olympos_skip_check_config | bool
+  vars:
+    olympos_kv_reach_url: "{{ olympos_kv_uri | default('https://' ~ olympos_kv_name ~ '.vault.azure.net/') }}"
+  block:
+    - name: Reach the Key Vault from the VM
+      ansible.builtin.uri:
+        url: "{{ olympos_kv_reach_url }}"
+        method: HEAD
+        timeout: 15
+        status_code: [-1]
+      register: olympos_kv_reach
+      # A vault created a moment ago may not resolve at once.
+      until: olympos_kv_reach.status | default(-1) > 0
+      retries: "{{ olympos_kv_reach_retries }}"
+      delay: "{{ olympos_kv_reach_delay }}"
+      changed_when: false
+      check_mode: false
+      failed_when: false
+
+    - name: Stop when the VM cannot reach the Key Vault
+      ansible.builtin.fail:
+        msg: >-
+          The VM {{ azure_vm_name }} ({{ olympos_vm_private_ip | default(ansible_host) }}) cannot reach the Key Vault
+          {{ olympos_kv_name }} at {{ olympos_kv_reach_url }} ({{ olympos_kv_reach.msg | default('') }}). It has no
+          public IP, so its subnet (azure_vm_subnet_id) needs an outbound path: a NAT gateway or a firewall route.
+          Fix the outbound path, then run the playbook again.
+      when: olympos_kv_reach.status | default(-1) <= 0

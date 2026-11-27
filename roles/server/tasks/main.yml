@@ -98,6 +98,9 @@
   ansible.builtin.set_fact:
     olympos_install_package: "{{ not olympos_is_installed | bool or olympos_installed_older | bool }}"
 
+- name: Key Vault from the VM
+  ansible.builtin.import_tasks: vault_reach.yml
+
 - name: PostgreSQL
   ansible.builtin.import_tasks: postgres.yml
 

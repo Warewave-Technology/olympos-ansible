@@ -1,0 +1,57 @@
+{
+ "_comment": [
+  "Cases for tests/run_azure_cases.sh --cases tests/server_reach_cases.json: the server role's Key Vault check",
+  "(tests/server_reach_only.yml) on a host with ansible_connection: local (tests/inventory/vm_local.yml). The vault",
+  "URL points at a closed local port, so the check fails wherever it runs; no case leaves this machine."
+ ],
+ "playbook": "tests/server_reach_only.yml",
+ "inventory": "tests/inventory/vm_local.yml",
+ "base_vars": {
+  "azure_vm_create": true,
+  "azure_vm_name": "vm-olympos",
+  "olympos_vm_private_ip": "10.20.0.4",
+  "azure_vm_subnet_id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos",
+  "olympos_kv_name": "kv-olympos-test",
+  "olympos_kv_uri": "http://127.0.0.1:9/",
+  "olympos_kv_reach_delay": 0
+ },
+ "base_state": {},
+ "cases": [
+  {
+   "name": "vault-unreachable",
+   "expect": {
+    "ok": false,
+    "output": [
+     "http://127.0.0.1:9/",
+     "kv-olympos-test",
+     "NAT gateway",
+     "FAILED - RETRYING"
+    ]
+   }
+  },
+  {
+   "name": "create-off",
+   "vars": {
+    "azure_vm_create": false
+   },
+   "expect": {
+    "ok": true,
+    "output_not": [
+     "NAT gateway"
+    ]
+   }
+  },
+  {
+   "name": "skip-check-config",
+   "vars": {
+    "olympos_skip_check_config": true
+   },
+   "expect": {
+    "ok": true,
+    "output_not": [
+     "NAT gateway"
+    ]
+   }
+  }
+ ]
+}

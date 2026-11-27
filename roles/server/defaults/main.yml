@@ -16,6 +16,10 @@ olympos_ui_port: 443
 olympos_extra_config: {}
 # Skip `olympos-server check-config -db` (only for a VM whose Key Vault is not reachable yet).
 olympos_skip_check_config: false
+# With azure_vm_create: HTTPS from the VM to the Key Vault before anything is installed (tasks/vault_reach.yml),
+# tried 6 x 10 s, since a vault the azure play has just created may not resolve at once.
+olympos_kv_reach_retries: 6
+olympos_kv_reach_delay: 10
 
 # Optional config keys: a key is left out of config.yaml while its variable is empty.
 olympos_slack_bot_token_ref: ""       # slack.botTokenRef (kv://...)
