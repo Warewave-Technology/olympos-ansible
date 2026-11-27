@@ -1,7 +1,7 @@
 # olympos-ansible
 
 Installs an Olympos server (systemd package) on one VM, together with the Azure resources it needs: Key Vault,
-KEK and HMAC key, a server identity, the Entra app registration and the admin assignments. Give it a release
+KEK, manifest key and HMAC key, a server identity, the Entra app registration and the admin assignments. Give it a release
 tag, the VM's address and the admins' Entra object IDs; it ends with a server that answers `/readyz`. Running
 it again with a newer tag upgrades. It can also create the Azure VM itself, in a subnet you give it, so one run
 goes from nothing to `/readyz` ([Create the VM](#create-the-vm)). When the VM is lost, `recover.yml` rebuilds the server on a new one from the
@@ -283,13 +283,18 @@ These are created only when absent. A re-run never replaces them, because a new 
 and a new KEK makes stored credentials and self backups unreadable:
 
 - the Key Vault key `olympos-kek`
+- the Key Vault key `olympos-manifest` (EC P-256; it signs the manifests of native ClickHouse backups, and a
+  manifest verifies only with the key version that signed it)
 - the Key Vault secret `olympos-hmac`
 - the Entra client secret `olympos-oidc-client-secret`
 
 If a key is missing while the VM already has an Olympos database with data, or if a key is deleted but
-recoverable, the run stops and prints the recover command instead of creating a new one.
+recoverable, the run stops and prints the recover command instead of creating a new one. `olympos-manifest` is the
+exception to the first rule: it is created next to existing data too, since a server installed before Olympos
+v0.4 never had it and a new one only signs the backups taken from then on. A deleted but recoverable one still
+stops the run. The server identity gets *Key Vault Crypto User* on both keys.
 
-`/etc/olympos/config.yaml` is the opposite of these three: the playbook owns it and renders it on every
+`/etc/olympos/config.yaml` is the opposite of these four: the playbook owns it and renders it on every
 run. Do not edit it by hand; put extra settings in `olympos_extra_config`.
 
 ## What happens to Azure objects that already exist

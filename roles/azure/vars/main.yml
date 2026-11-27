@@ -2,11 +2,12 @@
 # Fixed names and ids (DESIGN.md, global constraints). Not inventory variables: role vars win over the
 # inventory, so these cannot be changed by accident.
 olympos_kek_name: olympos-kek
+olympos_manifest_key_name: olympos-manifest   # signs the manifests of native ClickHouse backups
 olympos_hmac_secret_name: olympos-hmac
 olympos_client_secret_name: olympos-oidc-client-secret
 
 # Built-in Azure role definitions.
-olympos_role_crypto_user: 12338af0-0e69-4776-bea7-57ae8d297424       # Key Vault Crypto User (server, on the key)
+olympos_role_crypto_user: 12338af0-0e69-4776-bea7-57ae8d297424       # Key Vault Crypto User (server, on each key)
 olympos_role_secrets_officer: b86a8fe4-44ce-4948-aee5-eccb2c155cd7   # Key Vault Secrets Officer (server and signed-in user, on the vault)
 olympos_role_crypto_officer: 14b46e9e-c2b7-41b4-b07b-48a6ebf60603    # Key Vault Crypto Officer (signed-in user, on the vault)
 

@@ -469,6 +469,49 @@
       }
     },
     {
+      "name": "manifest-soft-deleted",
+      "state": {
+        "resource_groups": {
+          "rg-vms": {
+            "location": "westeurope"
+          },
+          "rg-olympos": {
+            "location": "westeurope"
+          }
+        },
+        "vaults": {
+          "kv-olympos-test": {
+            "name": "kv-olympos-test",
+            "resourceGroup": "rg-olympos",
+            "location": "westeurope",
+            "enableRbacAuthorization": true,
+            "enableSoftDelete": true,
+            "enablePurgeProtection": true,
+            "keys": {},
+            "secrets": {},
+            "deleted_keys": {
+              "olympos-manifest": {}
+            },
+            "deleted_secrets": {}
+          }
+        }
+      },
+      "expect": {
+        "ok": false,
+        "output": [
+          "olympos-manifest in kv-olympos-test is deleted but recoverable",
+          "az keyvault key recover --vault-name kv-olympos-test --name olympos-manifest --subscription 11111111-1111-4111-8111-111111111111"
+        ],
+        "log_not": [
+          "keyvault secret set",
+          "keyvault key create"
+        ],
+        "output_not": [
+          "--name olympos-kek --subscription"
+        ]
+      }
+    },
+    {
       "name": "two-apps-same-name",
       "state": {
         "apps": [
@@ -624,6 +667,17 @@
                 "versions": [
                   "v1"
                 ]
+              },
+              "olympos-manifest": {
+                "kty": "EC",
+                "curve": "P-256",
+                "ops": [
+                  "sign",
+                  "verify"
+                ],
+                "versions": [
+                  "v1"
+                ]
               }
             },
             "secrets": {
@@ -674,6 +728,110 @@
           "client_secret_reused"
         ]
       }
+    },
+    {
+      "name": "manifest-key-added-next-to-data",
+      "state": {
+        "resource_groups": {
+          "rg-vms": {
+            "location": "westeurope"
+          },
+          "rg-olympos": {
+            "location": "westeurope"
+          }
+        },
+        "vaults": {
+          "kv-olympos-test": {
+            "name": "kv-olympos-test",
+            "resourceGroup": "rg-olympos",
+            "location": "westeurope",
+            "enableRbacAuthorization": true,
+            "enableSoftDelete": true,
+            "enablePurgeProtection": true,
+            "keys": {
+              "olympos-kek": {
+                "kty": "RSA",
+                "size": 3072,
+                "ops": [
+                  "wrapKey",
+                  "unwrapKey"
+                ],
+                "versions": [
+                  "v1"
+                ]
+              }
+            },
+            "secrets": {
+              "olympos-hmac": {
+                "value": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "versions": [
+                  "v1"
+                ]
+              },
+              "olympos-oidc-client-secret": {
+                "value": "existing-client-secret-value",
+                "versions": [
+                  "v1"
+                ]
+              }
+            },
+            "deleted_keys": {},
+            "deleted_secrets": {}
+          }
+        },
+        "apps": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000003",
+            "appId": "c1000000-0000-4000-8000-000000000003",
+            "displayName": "olympos",
+            "web": {
+              "redirectUris": [],
+              "implicitGrantSettings": {
+                "enableIdTokenIssuance": false
+              }
+            },
+            "requiredResourceAccess": [],
+            "passwordCredentials": [],
+            "keyCredentials": []
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "output": [
+          "Create the key olympos-manifest"
+        ],
+        "log": [
+          "keyvault key create --vault-name kv-olympos-test --name olympos-manifest --kty EC --curve P-256 --ops sign verify"
+        ],
+        "log_not": [
+          "ad app credential reset",
+          "ad app create",
+          "keyvault secret set",
+          "--name olympos-kek --kty"
+        ],
+        "checks": [
+          "secrets_untouched",
+          "manifest_key"
+        ]
+      },
+      "vars": {
+        "olympos_db_has_data": true
+      },
+      "then": [
+        {
+          "expect": {
+            "ok": true,
+            "no_writes": true,
+            "output": [
+              "changed=0"
+            ],
+            "checks": [
+              "manifest_key"
+            ]
+          }
+        }
+      ]
     },
     {
       "name": "client-secret-without-app",
@@ -733,7 +891,8 @@
       "expect": {
         "ok": true,
         "log_count": {
-          "keyvault key create": 3
+          "keyvault key create --vault-name kv-olympos-test --name olympos-kek ": 3,
+          "keyvault key create --vault-name kv-olympos-test --name olympos-manifest ": 1
         },
         "checks": [
           "fresh_world"

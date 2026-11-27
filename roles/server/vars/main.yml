@@ -1,7 +1,8 @@
 ---
 # Fixed names and paths (DESIGN.md). Not inventory variables.
-# The three secret names are the same as in the azure role, which creates them.
+# The key and secret names are the same as in the azure role, which creates them.
 olympos_kek_name: olympos-kek
+olympos_manifest_key_name: olympos-manifest
 olympos_hmac_secret_name: olympos-hmac
 olympos_client_secret_name: olympos-oidc-client-secret
 

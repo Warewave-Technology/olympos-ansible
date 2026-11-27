@@ -203,6 +203,7 @@ def check_fresh_world(state, v, facts, ctx, graph_rights=True, consent=None):
     assert_(len(has_ra(state, sp_principal, CRYPTO_USER, kv_id + "/keys/olympos-kek")) == 1,
             "server lacks Crypto User on the key")
     assert_(len(has_ra(state, sp_principal, SECRETS_OFFICER, kv_id)) == 1, "server lacks Secrets Officer on vault")
+    check_manifest_key(state, v, facts, ctx)
     graph_role = [r for r in state["app_role_assignments"]
                   if r["principalId"] == sp_principal and r["resourceId"] == g["id"]]
     grants = [x for x in state["grants"] if x["clientId"] == sp["id"] and x["resourceId"] == g["id"]
@@ -224,6 +225,21 @@ def check_fresh_world(state, v, facts, ctx, graph_rights=True, consent=None):
     # The sign-in app itself never gets an app role (DESIGN: no Graph application permission).
     assert_(not [r for r in state["app_role_assignments"] if r["principalId"] == sp["id"]],
             "sign-in app's service principal got an app role")
+
+
+def check_manifest_key(state, v, facts, ctx):
+    """olympos-manifest (docs/install.md, "The manifest key"): EC P-256 for sign and verify, never rotated, and
+    the server identity holds Key Vault Crypto User on it."""
+    kv = state["vaults"][v["azure_key_vault_name"]]
+    kv_id = "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.KeyVault/vaults/{}".format(
+        v["azure_subscription_id"], kv["resourceGroup"], kv["name"])
+    key = kv["keys"].get("olympos-manifest")
+    assert_(key is not None, "olympos-manifest missing")
+    assert_(key.get("kty") == "EC" and key.get("curve") == "P-256" and key.get("ops") == ["sign", "verify"],
+            "olympos-manifest parameters wrong: {}".format(key))
+    assert_(len(key["versions"]) == 1, "olympos-manifest has {} versions (rotated!)".format(len(key["versions"])))
+    assert_(len(has_ra(state, server_principal(state, v), CRYPTO_USER, kv_id + "/keys/olympos-manifest")) == 1,
+            "server lacks Crypto User on olympos-manifest")
 
 
 def check_no_graph_role(state, v, facts, ctx):
@@ -399,6 +415,7 @@ CHECKS = {
     "non_azure_sp": check_non_azure_sp,
     "nothing_created": check_nothing_created,
     "secrets_untouched": check_secrets_untouched,
+    "manifest_key": check_manifest_key,
     "adopted_app": check_adopted_app,
 }
 

@@ -17,7 +17,8 @@ server that answers `/readyz`. Running it again with a newer tag upgrades.
 - Input: release tag (`olympos_version`, e.g. `v0.1.0`), target VM address, admin object IDs, Azure names,
   paths to the UI TLS certificate and key on the control node.
 - Azure, created if missing: Key Vault (RBAC, soft delete, purge protection, as `deploy/bicep/keyvault.bicep`),
-  KEK `olympos-kek` (RSA 3072, wrapKey/unwrapKey), secret `olympos-hmac`, the Entra app registration with
+  KEK `olympos-kek` (RSA 3072, wrapKey/unwrapKey), manifest key `olympos-manifest` (EC P-256, sign/verify;
+  Olympos v0.4 `docs/install.md` › "The manifest key"; `keyVault.manifestKeyName`), secret `olympos-hmac`, the Entra app registration with
   its client secret in Key Vault (`olympos-oidc-client-secret`), *Assignment required*, the admins assigned
   to the enterprise application.
 - Server identity, chosen by the flag `olympos_azure_vm`:
@@ -27,7 +28,8 @@ server that answers `/readyz`. Running it again with a newer tag upgrades.
     from a path on the control node, its public part added to the SP, the PEM written to
     `/etc/olympos/sp.pem`, and `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_CERTIFICATE_PATH` to
     `/etc/olympos/environment`; `managedIdentityClientID` empty.
-- The server identity gets: *Key Vault Crypto User* on the KEK, *Key Vault Secrets Officer* on the vault,
+- The server identity gets: *Key Vault Crypto User* on the KEK and on `olympos-manifest` (keys/sign and keys/get;
+  keys/verify is not needed, the server verifies with the public key), *Key Vault Secrets Officer* on the vault,
   and the Microsoft Graph application role `User.ReadBasic.All` (app role assignment on the identity's
   service principal). Graph is called with the server's own credential (`internal/app/app.go`: `d.Cred`),
   not with the Entra app; the public docs say otherwise and are wrong.
@@ -61,7 +63,9 @@ server that answers `/readyz`. Running it again with a newer tag upgrades.
   `olympos-hmac`, the play checks whether the VM already has an Olympos database with tables
   (`goose_db_version` in database `olympos`). If it does and a key is missing, stop: new keys would make
   that data unreadable. A key or secret that is deleted but recoverable: stop and print the
-  `az keyvault key recover` / `secret recover` command; do not create a new one.
+  `az keyvault key recover` / `secret recover` command; do not create a new one. `olympos-manifest` is created
+  next to existing data (a server from before v0.4 has data but no manifest key, and a new manifest key makes
+  nothing unreadable); only its deleted-but-recoverable check applies.
 - **Sign-in consent** (my call): the app gets the delegated Graph permissions `openid`, `profile`, `email`
   (what the server requests, `internal/server/auth.go`) and the play tries tenant-wide admin consent. If it
   fails for lack of rights, it continues and prints the command, like the Graph app role step.

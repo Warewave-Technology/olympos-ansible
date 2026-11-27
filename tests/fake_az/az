@@ -412,7 +412,13 @@ def c_key_create(state, opts, argv, sub):
                       "reused; in this state, the key can only be recovered or purged.".format(name), 1)
     k = vault["keys"].setdefault(name, {"versions": []})
     k["kty"] = one(opts, "--kty")
-    k["size"] = int(one(opts, "--size"))
+    if k["kty"] == "EC":
+        # az: --curve for EC keys; --size is for RSA only
+        if "--size" in opts or one(opts, "--curve") not in ("P-256", "P-384", "P-521", "P-256K"):
+            raise AzError("fake az: an EC key needs --curve and no --size", 2)
+        k["curve"] = one(opts, "--curve")
+    else:
+        k["size"] = int(one(opts, "--size"))
     k["ops"] = opts.get("--ops", [])
     k["versions"].append(uuid.uuid4().hex)
     return key_obj(vault, name, k)
@@ -1038,7 +1044,7 @@ COMMANDS = {
                                                  "--retention-days"}),
     ("keyvault", "key", "show"): (c_key_show, {"--vault-name", "--name"}),
     ("keyvault", "key", "show-deleted"): (c_key_show_deleted, {"--vault-name", "--name"}),
-    ("keyvault", "key", "create"): (c_key_create, {"--vault-name", "--name", "--kty", "--size", "--ops"}),
+    ("keyvault", "key", "create"): (c_key_create, {"--vault-name", "--name", "--kty", "--size", "--curve", "--ops"}),
     ("keyvault", "secret", "show"): (c_secret_show, {"--vault-name", "--name"}),
     ("keyvault", "secret", "show-deleted"): (c_secret_show_deleted, {"--vault-name", "--name"}),
     ("keyvault", "secret", "set"): (c_secret_set, {"--vault-name", "--name", "--value", "--file"}),
