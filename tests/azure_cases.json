@@ -769,10 +769,17 @@
           "az rest --method post --url https://graph.microsoft.com/v1.0/servicePrincipals/",
           "/appRoleAssignments --body",
           "f0000000-0000-4000-8000-0000000000a2",
-          "az ad app permission admin-consent --id "
+          "az ad app permission admin-consent --id ",
+          "Forbidden: Authorization_RequestDenied"
         ],
         "checks": [
           "no_graph_role"
+        ],
+        "output_not": [
+          "userObjectId",
+          "internalTransactionId",
+          "request-id",
+          "99999999-0000-4000-8000-000000000009"
         ]
       }
     },
@@ -786,11 +793,13 @@
       "expect": {
         "ok": true,
         "output": [
-          "Unauthorized(",
+          "Unauthorized: InvalidAuthenticationToken",
           "az ad app permission admin-consent --id "
         ],
         "output_not": [
-          "is not allowed to assign"
+          "is not allowed to assign",
+          "userObjectId",
+          "internalTransactionId"
         ],
         "checks": [
           "no_admin_consent"

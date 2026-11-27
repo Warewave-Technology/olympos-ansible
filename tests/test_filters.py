@@ -172,5 +172,47 @@ class DnsWrongTest(unittest.TestCase):
     def test_unresolved_name_is_wrong(self):
         self.assertEqual(self.f({"a.example": []}, "10.0.0.4"), ["a.example"])
 
+
+class AzErrorTest(unittest.TestCase):
+    def setUp(self):
+        self.f = _load().olympos_az_error
+
+    def test_legacy_admin_consent_body_gives_reason_and_code_only(self):
+        body = ('{"ClientData":{"userObjectId":"99999999-0000-4000-8000-000000000009","tenantId":"t"},'
+                '"message":"The user has no rights.","errorCode":"Authorization_RequestDenied",'
+                '"localizedErrorDetails":{"errorDetail":"x"},"timeStampUtc":"2026-11-27T10:00:00Z",'
+                '"clientRequestId":"c0ffee00-0000-4000-8000-000000000001",'
+                '"internalTransactionId":"d00d0000-0000-4000-8000-000000000002"}')
+        got = self.f("ERROR: Forbidden(" + body + ")\n")
+        self.assertEqual(got, "Forbidden: Authorization_RequestDenied")
+
+    def test_graph_body_gives_error_code(self):
+        body = ('{"error":{"code":"Authorization_RequestDenied","message":"Insufficient privileges.",'
+                '"innerError":{"date":"2026-11-21T00:00:00","request-id":"r"}}}')
+        self.assertEqual(self.f("ERROR: Forbidden(" + body + ")"), "Forbidden: Authorization_RequestDenied")
+
+    def test_body_on_the_next_lines(self):
+        self.assertEqual(self.f('ERROR: Bad Request(\n{"errorCode":\n "Authorization_RequestDenied"}\n)'),
+                         "Bad Request: Authorization_RequestDenied")
+
+    def test_body_without_reason(self):
+        self.assertEqual(self.f('{"error":{"code":"Request_BadRequest"}}'), "Request_BadRequest")
+
+    def test_plain_text_is_kept(self):
+        self.assertEqual(self.f("ERROR: Insufficient privileges to complete the operation.\n"),
+                         "Insufficient privileges to complete the operation.")
+
+    def test_broken_json_is_cut_at_the_brace(self):
+        self.assertEqual(self.f('ERROR: Bad Request({"userObjectId": "u", '), "Bad Request")
+
+    def test_long_line_is_truncated(self):
+        got = self.f("ERROR: " + "x" * 500)
+        self.assertEqual(len(got), 200)
+        self.assertTrue(got.endswith("..."))
+
+    def test_empty(self):
+        self.assertEqual(self.f(""), "no error text")
+        self.assertEqual(self.f(None), "no error text")
+
 if __name__ == "__main__":
     unittest.main()

@@ -260,15 +260,34 @@ def find_sp_by_id(state, ident):
     return None
 
 
-def check_deny(state, argv, graph_rest=False):
+def legacy_portal_error(state, reason, code, message):
+    """The body the legacy Entra portal API (main.iam.ad.ext.azure.com, behind admin-consent) answers with: the
+    caller's object ID, request and transaction IDs around a short code."""
+    uid = state.get("signed_in_user", {}).get("id", "")
+    body = json.dumps({"ClientData": {"userObjectId": uid, "tenantId": "t", "sessionId": str(uuid.uuid4())},
+                       "message": message, "errorCode": code,
+                       "localizedErrorDetails": {"errorDetail": message},
+                       "operationResults": None, "timeStampUtc": "2026-11-27T10:00:00Z",
+                       "clientRequestId": str(uuid.uuid4()), "internalTransactionId": str(uuid.uuid4()),
+                       "tenantId": "t", "userObjectId": uid, "exceptionType": "AADGraphException"})
+    return AzError("{}({})".format(reason, body), 1)
+
+
+def check_deny(state, argv, graph_rest=False, legacy=False):
     joined = " ".join(argv)
     for d in state.get("unauthorized", []):
         if d in joined:
             # e.g. the legacy admin-consent endpoint refusing the token of a non-admin
+            if legacy:
+                raise legacy_portal_error(state, "Unauthorized", "InvalidAuthenticationToken",
+                                          "Access token validation failure.")
             raise graph_rest_error(401, "Unauthorized", "InvalidAuthenticationToken",
                                    "Access token validation failure.")[0]
     for d in state.get("deny", []):
         if d in joined:
+            if legacy:
+                raise legacy_portal_error(state, "Forbidden", "Authorization_RequestDenied",
+                                          "Insufficient privileges to complete the operation.")
             if graph_rest:
                 raise graph_rest_error(403, "Forbidden", "Authorization_RequestDenied",
                                        "Insufficient privileges to complete the operation.")[0]
@@ -828,7 +847,7 @@ def c_list_grants(state, opts, argv, sub):
 
 def c_admin_consent(state, opts, argv, sub):
     a = find_app(state, one(opts, "--id"))
-    check_deny(state, argv, graph_rest=True)  # real: a raw request to the Entra portal API
+    check_deny(state, argv, legacy=True)  # real: a raw request to the Entra portal API
     sp = sp_for_app(state, a["appId"])
     if sp is None:
         raise AzError("Bad Request({\"message\":\"service principal missing\"})", 1)

@@ -1,7 +1,9 @@
 """Filters that turn a release tag into the asset names the Olympos release workflow publishes, and that pick
-the olympos-self backup recover.yml restores, and a resolver for the DNS wait of vm.yml."""
+the olympos-self backup recover.yml restores, a resolver for the DNS wait of vm.yml, and a short form of an az
+error."""
 from __future__ import annotations
 
+import json
 import re
 import socket
 
@@ -102,6 +104,43 @@ def olympos_dns_wrong(answers, ip):
     return [name for name, addrs in answers.items() if [a for a in addrs if ":" not in a] != [ip]]
 
 
+def _error_code(obj):
+    """The first "code" or "errorCode" string in a Graph error body, top level first."""
+    queue = [obj]
+    while queue:
+        cur = queue.pop(0)
+        if isinstance(cur, dict):
+            for key in ("code", "errorCode"):
+                if isinstance(cur.get(key), str) and cur[key]:
+                    return cur[key]
+            queue.extend(v for v in cur.values() if isinstance(v, (dict, list)))
+        elif isinstance(cur, list):
+            queue.extend(cur)
+    return ""
+
+
+def olympos_az_error(stderr, limit=200):
+    """A short form of an az error for a message: the HTTP reason and the error code of a Graph or legacy Entra
+    body ("Forbidden: Authorization_RequestDenied"), never the body itself, which carries request and transaction
+    IDs and the caller's object ID. Text without a body is kept, cut at the first brace and at limit characters."""
+    lines = [re.sub(r"^ERROR:\s*", "", line.strip()) for line in (stderr or "").splitlines()]
+    text = "\n".join(line for line in lines if line)
+    if not text:
+        return "no error text"
+    brace = text.find("{")
+    if brace < 0:
+        first = text.splitlines()[0]
+        return first if len(first) <= limit else first[:limit - 3] + "..."
+    reason = (text[:brace].strip().splitlines() or [""])[-1].rstrip("( ").strip()
+    end = text.rfind("}")
+    try:
+        code = _error_code(json.loads(text[brace:end + 1])) if end > brace else ""
+    except ValueError:
+        code = ""
+    short = ": ".join(p for p in (reason, code) if p) or "no error text"
+    return short if len(short) <= limit else short[:limit - 3] + "..."
+
+
 class FilterModule:
     def filters(self):
         return {
@@ -112,4 +151,5 @@ class FilterModule:
             "olympos_pick_backup": olympos_pick_backup,
             "olympos_resolve": olympos_resolve,
             "olympos_dns_wrong": olympos_dns_wrong,
+            "olympos_az_error": olympos_az_error,
         }
