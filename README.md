@@ -2,7 +2,9 @@
 
 Installs an Olympos server (systemd package) on one VM, together with the Azure resources it needs: Key Vault,
 KEK, manifest key and HMAC key, a server identity, the Entra app registration and the admin assignments. Give it a release
-tag, the VM's address and the admins' Entra object IDs; it ends with a server that answers `/readyz`. Running
+tag, the VM's address and the admins' Entra object IDs; it ends with a server that answers `/readyz`. The server signs in
+with Entra ID: the config it writes sets `auth.mode: entra` explicitly, because since Olympos v0.5 the server's default is
+local accounts. Local accounts are not supported by this installer yet. Running
 it again with a newer tag upgrades. It can also create the Azure VM itself, in a subnet you give it, so one run
 goes from nothing to `/readyz` ([Create the VM](#create-the-vm)). When the VM is lost, `recover.yml` rebuilds the server on a new one from the
 existing Azure objects and the latest Olympos self backup ([Recover a lost server](#recover-a-lost-server)). See

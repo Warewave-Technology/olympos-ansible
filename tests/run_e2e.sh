@@ -184,6 +184,7 @@ PY
   check "drop-in grants CAP_NET_BIND_SERVICE" vm grep -q CAP_NET_BIND_SERVICE /etc/systemd/system/olympos-server.service.d/bind.conf
   check "environment names the service principal files" vm grep -q '^AZURE_CLIENT_CERTIFICATE_PATH=/etc/olympos/sp.pem$' /etc/olympos/environment
   check "config.yaml points at the fake vault" vm grep -q 'kv-olympos-test' /etc/olympos/config.yaml
+  check "config.yaml sets auth.mode entra" vm grep -q 'mode: entra' /etc/olympos/config.yaml
   check "the service has not been started yet" test "$(unit_state)" = inactive
   check "the fake az created the vault and its three secrets" python3 -I - "$work/$distro-az-state.json" <<'PY'
 import json, sys

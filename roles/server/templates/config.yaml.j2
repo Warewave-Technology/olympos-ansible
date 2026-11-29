@@ -1,7 +1,8 @@
 {#
   The whole /etc/olympos/config.yaml: the keys of deploy/systemd/config.yaml that apply to this install,
   built as a dict, deep-merged with olympos_extra_config and written as YAML. Optional keys appear only
-  when their variable is set.
+  when their variable is set. auth.mode is entra, always written: this installer sets up Entra ID sign-in,
+  and since Olympos v0.5 the server's default is local accounts (older servers ignore the key).
 #}
 {%- set key_vault = {
       'provider': 'azure',
@@ -23,6 +24,7 @@
         'tlsCertFile': olympos_config_dir ~ '/tls/ui.crt',
         'tlsKeyFile': olympos_config_dir ~ '/tls/ui.key',
       },
+      'auth': {'mode': 'entra'},
       'entra': {
         'tenantID': olympos_tenant_id,
         'clientID': olympos_app_client_id,
