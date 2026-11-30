@@ -177,7 +177,10 @@ tests/run_recover_e2e.sh                                           # recover.yml
 ```
 
 The two `run_*e2e.sh` scripts start systemd containers (`docker`, `community.docker`) and download the release
-packages and PostgreSQL from the internet; each takes a while.
+packages and PostgreSQL from the internet; each takes a while. By default they install v0.1.0-rc.4 and upgrade to
+v0.1.0 (`run_recover_e2e.sh`: v0.1.0). Other releases:
+`OLYMPOS_E2E_OLD=v0.4.1 OLYMPOS_E2E_NEW=v0.5.0 tests/run_e2e.sh` and `OLYMPOS_E2E_VERSION=v0.5.0 tests/run_recover_e2e.sh`.
+From v0.5 on, the upgrade step also checks that check-config and the server's log carry no `auth.mode` warning.
 
 ## Upgrade
 

@@ -3,19 +3,22 @@
 # on Ubuntu 24.04 and Rocky 9, one after the other.
 #   tests/run_e2e.sh                 both distros
 #   tests/run_e2e.sh rocky           only these
+#   OLYMPOS_E2E_OLD=v0.4.1 OLYMPOS_E2E_NEW=v0.5.0 tests/run_e2e.sh
+#                                    other releases (default: v0.1.0-rc.4 and v0.1.0); NEW must be newer
 # Needs docker, ansible with community.docker, cosign (OLYMPOS_COSIGN_BIN, default: cosign), openssl,
 # python3 and network access (GitHub releases, apt.postgresql.org / download.postgresql.org). The first
-# run downloads the v0.1.0-rc.4 and v0.1.0 packages of the machine's architecture (about 200 MB each)
+# run downloads the OLD and NEW packages of the machine's architecture (about 200 MB each)
 # into .cache/. The Azure side is the fake az (tests/fake_az); no real Azure, no real cluster.
 #
 # Per distro (olympos_azure_vm: false, a generated service principal PEM and UI certificate):
-#   1  v0.1.0-rc.4  stops at check-config: "key vault: read the HMAC secret" (the fake vault does not
-#                   resolve); package, config, TLS files, drop-in are in place, the service never started
-#   2  v0.1.0-rc.4  -e olympos_skip_check_config=true: the service starts and logs "load hmac key"; on Rocky,
-#                   firewalld (running in that container) has 443/tcp and 8443/tcp open
-#   3  v0.1.0       upgrade: a pre-upgrade dump of the rc.4 database, the new version installed
-#   4  v0.1.0-rc.4  downgrade: refused ("downgrades are not supported"), nothing changed
-#   5  v0.1.0       idempotency: PLAY RECAP shows changed=0
+#   1  OLD  stops at check-config: "key vault: read the HMAC secret" (the fake vault does not resolve);
+#           package, config (auth.mode: entra), TLS files, drop-in are in place, the service never started
+#   2  OLD  -e olympos_skip_check_config=true: the service starts and logs "load hmac key"; on Rocky,
+#           firewalld (running in that container) has 443/tcp and 8443/tcp open
+#   3  NEW  upgrade: a pre-upgrade dump of the OLD database, the new version installed; from v0.5 on,
+#           check-config by hand has no auth.mode warning and the server logs sign-in mode entra
+#   4  OLD  downgrade: refused ("downgrades are not supported"), nothing changed
+#   5  NEW  idempotency: PLAY RECAP shows changed=0
 # The containers (olympos-ans-e2e-*), their images and the temporary files are removed on exit, also on
 # failure. OLYMPOS_E2E_KEEP=1 keeps them (and the logs) for debugging.
 set -euo pipefail
@@ -37,6 +40,16 @@ for tool in docker ansible-playbook openssl python3; do
 done
 cosign_bin="${OLYMPOS_COSIGN_BIN:-cosign}"
 "$cosign_bin" version >/dev/null 2>&1 || { echo "cannot run cosign ($cosign_bin): install it or set OLYMPOS_COSIGN_BIN" >&2; exit 2; }
+
+old="${OLYMPOS_E2E_OLD:-v0.1.0-rc.4}"
+new="${OLYMPOS_E2E_NEW:-v0.1.0}"
+# The package version of a release tag: v0.1.0-rc.4 -> 0.1.0~rc.4-1 (deb and rpm alike).
+pkg_of() { local v="${1#v}"; printf '%s-1' "${v/-rc/~rc}"; }
+# at_least <tag> <tag>: the first is the second or newer (an rc counts as its release).
+at_least() { [ "$(printf '%s\n%s\n' "${1#v}" "${2#v}" | sort -V | head -1)" = "${2#v}" ]; }
+at_least "$new" "$old" && [ "$new" != "$old" ] || { echo "OLYMPOS_E2E_NEW ($new) must be newer than OLYMPOS_E2E_OLD ($old)" >&2; exit 2; }
+old_pkg="$(pkg_of "$old")"
+new_pkg="$(pkg_of "$new")"
 
 distros=("$@")
 [ ${#distros[@]} -gt 0 ] || distros=(ubuntu rocky)
@@ -161,16 +174,16 @@ PY
   done
   [ "$state" = running ] || [ "$state" = degraded ] || { fail "systemd state is '$state' after 60 s"; require; }
 
-  # 1. rc.4, stops at check-config
-  say "[$distro 1] v0.1.0-rc.4, check-config stops the run"
-  playbook 1-first -e olympos_version=v0.1.0-rc.4
+  # 1. OLD, stops at check-config
+  say "[$distro 1] $old, check-config stops the run"
+  playbook 1-first -e "olympos_version=$old"
   [ "$rc" -ne 0 ] && pass "the run failed (rc=$rc)" || fail "the run succeeded but check-config must fail"
   in_log "olympos-server check-config -db failed" && in_log "key vault: read the HMAC secret" \
     && pass "failed with: key vault: read the HMAC secret" || { fail "no 'key vault: read the HMAC secret' in the output"; tail_log; }
   in_log "TASK [server : Check the configuration]" || in_log "Run olympos-server check-config" \
     && pass "the failing task is check-config (the server role got that far)" || fail "check-config was never reached"
   require
-  check "package version is 0.1.0~rc.4-1 (got $(pkg_version 2>&1))" test "$(pkg_version)" = '0.1.0~rc.4-1'
+  check "package version is $old_pkg (got $(pkg_version 2>&1))" test "$(pkg_version)" = "$old_pkg"
   check "config.yaml is 640 root:olympos" file_is /etc/olympos/config.yaml 640 root:olympos
   check "environment is 640 root:olympos" file_is /etc/olympos/environment 640 root:olympos
   check "sp.pem is 640 root:olympos" file_is /etc/olympos/sp.pem 640 root:olympos
@@ -195,11 +208,11 @@ PY
   require
 
   # 2. the service starts
-  say "[$distro 2] v0.1.0-rc.4 again, check-config skipped: the service starts"
-  playbook 2-skip -e olympos_version=v0.1.0-rc.4 -e olympos_skip_check_config=true
+  say "[$distro 2] $old again, check-config skipped: the service starts"
+  playbook 2-skip -e "olympos_version=$old" -e olympos_skip_check_config=true
   [ "$rc" -eq 0 ] && pass "the run succeeded" || { fail "the run failed (rc=$rc)"; tail_log; }
   require
-  check "package version still 0.1.0~rc.4-1" test "$(pkg_version)" = '0.1.0~rc.4-1'
+  check "package version still $old_pkg" test "$(pkg_version)" = "$old_pkg"
   local n=0
   local journal=""
   while :; do
@@ -237,11 +250,11 @@ PY
   old_version="$(pkg_version)"
 
   # 3. upgrade
-  say "[$distro 3] v0.1.0, upgrade with a pre-upgrade dump"
-  playbook 3-upgrade -e olympos_version=v0.1.0 -e olympos_skip_check_config=true
+  say "[$distro 3] $new, upgrade with a pre-upgrade dump"
+  playbook 3-upgrade -e "olympos_version=$new" -e olympos_skip_check_config=true
   [ "$rc" -eq 0 ] && pass "the run succeeded" || { fail "the run failed (rc=$rc)"; tail_log; }
   require
-  check "package version is 0.1.0-1 (got $(pkg_version 2>&1))" test "$(pkg_version)" = '0.1.0-1'
+  check "package version is $new_pkg (got $(pkg_version 2>&1))" test "$(pkg_version)" = "$new_pkg"
   dump="$(vm sh -c "ls /var/lib/olympos/pre-upgrade/${old_version}-*.dump" 2>/dev/null | head -1 || true)"
   say "  dump: ${dump:-none}"
   check "a dump /var/lib/olympos/pre-upgrade/${old_version}-*.dump exists" test -n "$dump"
@@ -254,26 +267,44 @@ PY
   check "no pre-upgrade dump is left half-written" test -z "$(vm sh -c 'ls /var/lib/olympos/pre-upgrade | grep -v "\.dump$"' || true)"
   st="$(unit_state)"
   case "$st" in active | activating) pass "unit is $st after the upgrade";; *) fail "unit is '$st' after the upgrade";; esac
+  # Since v0.5 the default sign-in mode is local: an Entra install without auth.mode: entra gets a warning from
+  # check-config and from the server. check-config fails later at the fake vault; that error shows it got past
+  # the warning.
+  if at_least "$new" v0.5.0; then
+    cc="$(vm sh -c 'cd /var/lib/olympos && set -a && . /etc/olympos/environment && runuser -u olympos -- olympos-server check-config -db' 2>&1 || true)"
+    check "check-config by hand reached the key vault (got: $(head -c 200 <<<"$cc" | tr '\n' ' '))" grep -qF 'key vault: read the HMAC secret' <<<"$cc"
+    check "check-config by hand has no auth.mode warning" bash -c '! grep -qF "auth.mode is local" <<<"$1"' _ "$cc"
+    n=0
+    while :; do
+      journal="$(vm journalctl -u olympos-server --no-pager 2>/dev/null || true)"
+      grep 'sign-in mode' <<<"$journal" | grep -q entra && break
+      [ $n -ge 30 ] && break
+      sleep 1; n=$((n + 1))
+    done
+    say "  log:  $(grep 'sign-in mode' <<<"$journal" | tail -1 | cut -c1-200)"
+    check "the server logs sign-in mode entra" bash -c 'grep "sign-in mode" <<<"$1" | grep -q entra' _ "$journal"
+    check "the server log has no auth.mode warning" bash -c '! grep -qF "auth.mode is local" <<<"$1"' _ "$journal"
+  fi
   dumps_before="$(vm sh -c 'ls /var/lib/olympos/pre-upgrade | wc -l')"
 
   # 4. downgrade refused
-  say "[$distro 4] v0.1.0-rc.4, a downgrade is refused"
-  playbook 4-downgrade -e olympos_version=v0.1.0-rc.4 -e olympos_skip_check_config=true
+  say "[$distro 4] $old, a downgrade is refused"
+  playbook 4-downgrade -e "olympos_version=$old" -e olympos_skip_check_config=true
   [ "$rc" -ne 0 ] && pass "the run failed (rc=$rc)" || fail "the downgrade was not refused"
   in_log "downgrades are not supported" && pass "failed with: downgrades are not supported" \
     || { fail "no 'downgrades are not supported' in the output"; tail_log; }
-  check "package version still 0.1.0-1" test "$(pkg_version)" = '0.1.0-1'
+  check "package version still $new_pkg" test "$(pkg_version)" = "$new_pkg"
   check "no new dump was made" test "$(vm sh -c 'ls /var/lib/olympos/pre-upgrade | wc -l')" = "$dumps_before"
   require
 
   # 5. idempotency
-  say "[$distro 5] v0.1.0 again: nothing changes"
-  playbook 5-idempotent -e olympos_version=v0.1.0 -e olympos_skip_check_config=true
+  say "[$distro 5] $new again: nothing changes"
+  playbook 5-idempotent -e "olympos_version=$new" -e olympos_skip_check_config=true
   [ "$rc" -eq 0 ] && pass "the run succeeded" || { fail "the run failed (rc=$rc)"; tail_log; }
   say "  $(grep -E '^[^ ].* : ok=' "$log" | sed 's/  */ /g' | tr '\n' ';')"
   check "PLAY RECAP: changed=0 (every host, localhost included; got $(changed_total))" test "$(changed_total)" = 0
   check "PLAY RECAP: failed=0 unreachable=0" test "$(failed_total)" = 0
-  check "package version still 0.1.0-1" test "$(pkg_version)" = '0.1.0-1'
+  check "package version still $new_pkg" test "$(pkg_version)" = "$new_pkg"
   require
 }
 

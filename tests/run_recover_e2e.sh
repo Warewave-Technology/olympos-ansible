@@ -3,11 +3,13 @@
 # and Rocky 9, one distro after the other.
 #   tests/run_recover_e2e.sh                 both distros
 #   tests/run_recover_e2e.sh ubuntu          only these
+#   OLYMPOS_E2E_VERSION=v0.5.0 tests/run_recover_e2e.sh
+#                                            another release (default: v0.1.0)
 # Needs what tests/run_e2e.sh needs (docker, ansible with community.docker, cosign, openssl, python3, network
 # access for the release and PGDG). The Azure side is the fake az (tests/fake_az), storage accounts included;
 # no real Azure. Per distro, with olympos_azure_vm: false and olympos_skip_check_config: true (the fake vault
 # cannot be reached, so the server stops at "load hmac key" after its migrations):
-#   1  old VM: site.yml v0.1.0; the server migrates its database; two olympos-self copies are made from it
+#   1  old VM: site.yml with that release; the server migrates its database; two olympos-self copies are made from it
 #      with pg_dump -Fc (tests/self_copy.py): R1 in both members of a destination group (fake storage
 #      accounts A and B), R2 (newer, one more row) only in B
 #   2  recover.yml against the old VM: refused (it has data that recover.yml did not restore)
@@ -35,6 +37,8 @@ for tool in docker ansible-playbook openssl python3; do
 done
 cosign_bin="${OLYMPOS_COSIGN_BIN:-cosign}"
 "$cosign_bin" version >/dev/null 2>&1 || { echo "cannot run cosign ($cosign_bin): install it or set OLYMPOS_COSIGN_BIN" >&2; exit 2; }
+
+version="${OLYMPOS_E2E_VERSION:-v0.1.0}"
 
 distros=("$@")
 [ ${#distros[@]} -gt 0 ] || distros=(ubuntu rocky)
@@ -197,9 +201,9 @@ PY
 EOF
 
   # 1. the lost server
-  say "[$distro 1] old VM: site.yml v0.1.0, then two olympos-self copies of its database"
+  say "[$distro 1] old VM: site.yml $version, then two olympos-self copies of its database"
   start_vm "$old"
-  playbook "$old" 1-old site.yml -e olympos_version=v0.1.0
+  playbook "$old" 1-old site.yml -e "olympos_version=$version"
   [ "$rc" -eq 0 ] && pass "site.yml succeeded" || { fail "site.yml failed (rc=$rc)"; tail_log; }
   require
   check "the server migrated the database olympos" wait_for_goose "$old"
@@ -212,7 +216,7 @@ EOF
 
   # 2. refused on a VM with data
   say "[$distro 2] recover.yml against the old VM is refused"
-  playbook "$old" 2-refused recover.yml -e olympos_version=v0.1.0 -e "@$work/recover-vars.json"
+  playbook "$old" 2-refused recover.yml -e "olympos_version=$version" -e "@$work/recover-vars.json"
   [ "$rc" -ne 0 ] && pass "the run failed (rc=$rc)" || fail "recover.yml ran over existing data"
   in_log "already has an Olympos database with data" && pass "failed with: already has an Olympos database with data" \
     || { fail "no 'already has an Olympos database with data' in the output"; tail_log; }
@@ -224,7 +228,7 @@ EOF
   say "[$distro 3] new VM: recover.yml restores R2"
   az_mark="$(wc -l < "$work/$distro-az.log")"
   start_vm "$new"
-  playbook "$new" 3-recover recover.yml -e olympos_version=v0.1.0 -e "@$work/recover-vars.json"
+  playbook "$new" 3-recover recover.yml -e "olympos_version=$version" -e "@$work/recover-vars.json"
   [ "$rc" -eq 0 ] && pass "recover.yml succeeded" || { fail "recover.yml failed (rc=$rc)"; tail_log; }
   require
   in_log "Restoring run $R2" && pass "chose R2, the newest copy over both members" || fail "did not choose R2"
@@ -239,6 +243,7 @@ EOF
   check "the dump was removed from the VM" test -z "$(on "$new" sh -c 'ls -A /var/lib/olympos/restore')"
   check "the recover cache on the control node was removed" test ! -e "$root/.cache/recover"
   check "config.yaml keeps the local DSN" on "$new" grep -q 'dsn: postgres:///olympos?host=/var/run/postgresql' /etc/olympos/config.yaml
+  check "config.yaml sets auth.mode entra" on "$new" grep -q 'mode: entra' /etc/olympos/config.yaml
   local n=0 journal=""
   while :; do
     journal="$(on "$new" journalctl -u olympos-server --no-pager 2>/dev/null || true)"
@@ -255,7 +260,7 @@ EOF
   # 4. idempotent
   say "[$distro 4] new VM again: nothing to do"
   marker="$(on "$new" sha256sum /var/lib/olympos/recovered-from.json)"
-  playbook "$new" 4-again recover.yml -e olympos_version=v0.1.0 -e "@$work/recover-vars.json"
+  playbook "$new" 4-again recover.yml -e "olympos_version=$version" -e "@$work/recover-vars.json"
   [ "$rc" -eq 0 ] && pass "recover.yml succeeded" || { fail "recover.yml failed (rc=$rc)"; tail_log; }
   check "PLAY RECAP: changed=0 (got $(changed_total))" test "$(changed_total)" = 0
   check "nothing was restored again (marker unchanged, no storage call)" \
@@ -273,7 +278,7 @@ state["vaults"]["kv-olympos-test"]["secrets"]["olympos-db-dsn"] = {
 json.dump(state, open(sys.argv[1], "w"), indent=2)
 PY
   start_vm "$ext"
-  playbook "$ext" 5-external recover.yml -e olympos_version=v0.1.0 -e olympos_database=external \
+  playbook "$ext" 5-external recover.yml -e "olympos_version=$version" -e olympos_database=external \
     -e olympos_database_dsn_ref=kv://kv-olympos-test/olympos-db-dsn
   [ "$rc" -eq 0 ] && pass "recover.yml succeeded" || { fail "recover.yml failed (rc=$rc)"; tail_log; }
   require
