@@ -198,11 +198,14 @@ PY
   check "environment names the service principal files" vm grep -q '^AZURE_CLIENT_CERTIFICATE_PATH=/etc/olympos/sp.pem$' /etc/olympos/environment
   check "config.yaml points at the fake vault" vm grep -q 'kv-olympos-test' /etc/olympos/config.yaml
   check "config.yaml sets auth.mode entra" vm grep -q 'mode: entra' /etc/olympos/config.yaml
+  check "config.yaml names the report signing key" vm grep -q 'reportSigningKeyName: olympos-report-signing' /etc/olympos/config.yaml
+  check "config.yaml sets reports.typstBin" vm grep -q 'typstBin: /usr/lib/olympos/bin/typst' /etc/olympos/config.yaml
   check "the service has not been started yet" test "$(unit_state)" = inactive
-  check "the fake az created the vault and its three secrets" python3 -I - "$work/$distro-az-state.json" <<'PY'
+  check "the fake az created the vault, its three keys and two secrets" python3 -I - "$work/$distro-az-state.json" <<'PY'
 import json, sys
 kv = json.load(open(sys.argv[1]))["vaults"]["kv-olympos-test"]
-assert "olympos-kek" in kv["keys"] and {"olympos-hmac", "olympos-oidc-client-secret"} <= set(kv["secrets"]), kv
+assert {"olympos-kek", "olympos-manifest", "olympos-report-signing"} <= set(kv["keys"]), kv
+assert {"olympos-hmac", "olympos-oidc-client-secret"} <= set(kv["secrets"]), kv
 PY
   check "the azure role ran only against the fake az (log has calls)" test -s "$work/$distro-az.log"
   require

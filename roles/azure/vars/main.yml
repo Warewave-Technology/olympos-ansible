@@ -3,6 +3,9 @@
 # inventory, so these cannot be changed by accident.
 olympos_kek_name: olympos-kek
 olympos_manifest_key_name: olympos-manifest   # signs the manifests of native ClickHouse backups
+olympos_report_signing_key_name: olympos-report-signing   # signs the manifests of archived reports (Olympos v0.6)
+# Both EC P-256, sign/verify; created by tasks/keys.yml, Crypto User for the server in tasks/graph.yml.
+olympos_signing_keys: ["{{ olympos_manifest_key_name }}", "{{ olympos_report_signing_key_name }}"]
 olympos_hmac_secret_name: olympos-hmac
 olympos_client_secret_name: olympos-oidc-client-secret
 

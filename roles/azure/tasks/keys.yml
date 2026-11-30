@@ -1,13 +1,15 @@
 ---
-# The key encryption key olympos-kek, the manifest key olympos-manifest and the secrets olympos-hmac and
-# olympos-oidc-client-secret. All four are looked up first; nothing is created when one of them is deleted but
-# recoverable, or when a missing KEK or secret would sit next to existing Olympos data (a new KEK or HMAC key makes
-# that data unreadable). Existing ones are never touched. The client secret itself is created in entra.yml, once
-# the app exists.
+# The key encryption key olympos-kek, the signing keys olympos-manifest and olympos-report-signing and the secrets
+# olympos-hmac and olympos-oidc-client-secret. All of them are looked up first; nothing is created when one of them
+# is deleted but recoverable, or when a missing KEK or secret would sit next to existing Olympos data (a new KEK or
+# HMAC key makes that data unreadable). Existing ones are never touched. The client secret itself is created in
+# entra.yml, once the app exists.
 #
-# olympos-manifest (docs/install.md, "The manifest key") signs the manifests of native ClickHouse backups. It is
-# created next to existing data too: a server installed before v0.4 has data but never had this key, and a new
-# key makes nothing unreadable (it only signs backups taken from now on).
+# The signing keys (olympos_signing_keys, both EC P-256 for sign and verify) sign in Key Vault; the server verifies
+# with their cached public keys. olympos-manifest (Olympos docs/install.md, "The manifest key") signs the manifests
+# of native ClickHouse backups, olympos-report-signing the manifests of archived reports (Olympos v0.6). They are
+# created next to existing data too: a server installed before v0.4 (v0.6) has data but never had the key, and a
+# new signing key makes nothing unreadable (it only signs what is written from now on).
 #
 # Data-plane calls retry only on Forbidden: the signed-in user's new role assignment takes up to a few
 # minutes to reach Key Vault. "Not found" is (KeyNotFound) / (SecretNotFound), exit 3. A vault that does
@@ -26,17 +28,18 @@
   failed_when: olympos_az_kek_show.rc != 0 and olympos_az_kek_show.stderr is not search('[(]KeyNotFound[)]')
   when: not (ansible_check_mode and olympos_kv_new)
 
-- name: Look up the key olympos-manifest
+- name: Look up the signing keys
   ansible.builtin.command:
-    argv: [az, keyvault, key, show, --vault-name, "{{ azure_key_vault_name }}", --name, "{{ olympos_manifest_key_name }}",
+    argv: [az, keyvault, key, show, --vault-name, "{{ azure_key_vault_name }}", --name, "{{ item }}",
            --subscription, "{{ azure_subscription_id }}", --output, none]
-  register: olympos_az_manifest_show
+  loop: "{{ olympos_signing_keys }}"
+  register: olympos_az_signing_show
   changed_when: false
   check_mode: false
   retries: "{{ olympos_azure_retries }}"
   delay: "{{ olympos_azure_retry_delay }}"
-  until: olympos_az_manifest_show.rc == 0 or 'Forbidden' not in olympos_az_manifest_show.stderr
-  failed_when: olympos_az_manifest_show.rc != 0 and olympos_az_manifest_show.stderr is not search('[(]KeyNotFound[)]')
+  until: olympos_az_signing_show.rc == 0 or 'Forbidden' not in olympos_az_signing_show.stderr
+  failed_when: olympos_az_signing_show.rc != 0 and olympos_az_signing_show.stderr is not search('[(]KeyNotFound[)]')
   when: not (ansible_check_mode and olympos_kv_new)
 
 # --query id: az would print the secret value otherwise.
@@ -59,7 +62,9 @@
 - name: Record which of them exist
   ansible.builtin.set_fact:
     olympos_kek_exists: "{{ olympos_az_kek_show.rc | default(1) == 0 }}"
-    olympos_manifest_key_exists: "{{ olympos_az_manifest_show.rc | default(1) == 0 }}"
+    olympos_signing_keys_missing: >-
+      {{ olympos_signing_keys | reject('in', olympos_az_signing_show.results | selectattr('rc', 'defined')
+         | selectattr('rc', 'equalto', 0) | map(attribute='item') | list) | list }}
     olympos_hmac_exists: "{{ olympos_az_secret_show.results[0].rc | default(1) == 0 }}"
     olympos_client_secret_exists: "{{ olympos_az_secret_show.results[1].rc | default(1) == 0 }}"
 
@@ -76,18 +81,19 @@
   failed_when: olympos_az_kek_deleted.rc != 0 and olympos_az_kek_deleted.stderr is not search('[(]KeyNotFound[)]')
   when: not (ansible_check_mode and olympos_kv_new) and not olympos_kek_exists
 
-- name: Look for a deleted olympos-manifest
+- name: Look for deleted signing keys
   ansible.builtin.command:
-    argv: [az, keyvault, key, show-deleted, --vault-name, "{{ azure_key_vault_name }}", --name,
-           "{{ olympos_manifest_key_name }}", --subscription, "{{ azure_subscription_id }}", --output, none]
-  register: olympos_az_manifest_deleted
+    argv: [az, keyvault, key, show-deleted, --vault-name, "{{ azure_key_vault_name }}", --name, "{{ item }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  loop: "{{ olympos_signing_keys_missing }}"
+  register: olympos_az_signing_deleted
   changed_when: false
   check_mode: false
   retries: "{{ olympos_azure_retries }}"
   delay: "{{ olympos_azure_retry_delay }}"
-  until: olympos_az_manifest_deleted.rc == 0 or 'Forbidden' not in olympos_az_manifest_deleted.stderr
-  failed_when: olympos_az_manifest_deleted.rc != 0 and olympos_az_manifest_deleted.stderr is not search('[(]KeyNotFound[)]')
-  when: not (ansible_check_mode and olympos_kv_new) and not olympos_manifest_key_exists
+  until: olympos_az_signing_deleted.rc == 0 or 'Forbidden' not in olympos_az_signing_deleted.stderr
+  failed_when: olympos_az_signing_deleted.rc != 0 and olympos_az_signing_deleted.stderr is not search('[(]KeyNotFound[)]')
+  when: not (ansible_check_mode and olympos_kv_new)
 
 - name: Look for deleted secrets
   ansible.builtin.command:
@@ -115,7 +121,8 @@
   vars:
     olympos_recoverable_keys: >-
       {{ ([olympos_kek_name] if olympos_az_kek_deleted.rc | default(1) == 0 else [])
-         + ([olympos_manifest_key_name] if olympos_az_manifest_deleted.rc | default(1) == 0 else []) }}
+         + (olympos_az_signing_deleted.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'equalto', 0)
+            | map(attribute='item') | list) }}
     olympos_recoverable: >-
       {{ olympos_recoverable_keys
          + (olympos_az_secret_deleted.results | selectattr('rc', 'defined') | selectattr('rc', 'equalto', 0)
@@ -129,7 +136,7 @@
             | map('regex_replace', '$', ' --subscription ' ~ azure_subscription_id) | list) }}
   when: olympos_recoverable | length > 0
 
-# The constraint covers the KEK and both secrets, not olympos-manifest: none of them is created next to existing
+# The constraint covers the KEK and both secrets, not the signing keys: none of them is created next to existing
 # data.
 - name: Stop when a key or secret is missing but the VM already has Olympos data
   ansible.builtin.fail:
@@ -177,17 +184,17 @@
   until: olympos_az_kek_create.rc | default(0) == 0 or 'Forbidden' not in olympos_az_kek_create.stderr | default('')
   when: not olympos_kek_exists
 
-- name: Create the key olympos-manifest (EC P-256, sign/verify)
+- name: Create the missing signing keys (EC P-256, sign/verify)
   ansible.builtin.command:
-    argv: [az, keyvault, key, create, --vault-name, "{{ azure_key_vault_name }}", --name, "{{ olympos_manifest_key_name }}",
+    argv: [az, keyvault, key, create, --vault-name, "{{ azure_key_vault_name }}", --name, "{{ item }}",
            --kty, EC, --curve, P-256, --ops, sign, verify,
            --subscription, "{{ azure_subscription_id }}", --output, none]
+  loop: "{{ olympos_signing_keys_missing }}"
   changed_when: true
-  register: olympos_az_manifest_create
+  register: olympos_az_signing_create
   retries: "{{ olympos_azure_retries }}"
   delay: "{{ olympos_azure_retry_delay }}"
-  until: olympos_az_manifest_create.rc | default(0) == 0 or 'Forbidden' not in olympos_az_manifest_create.stderr | default('')
-  when: not olympos_manifest_key_exists
+  until: olympos_az_signing_create.rc | default(0) == 0 or 'Forbidden' not in olympos_az_signing_create.stderr | default('')
 
 # The value is generated and handed to az on stdin (--file /dev/stdin): it is never in a process argument,
 # a file or the task output. printf is a bash builtin, so it starts no process either.

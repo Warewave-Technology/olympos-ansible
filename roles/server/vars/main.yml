@@ -3,6 +3,7 @@
 # The key and secret names are the same as in the azure role, which creates them.
 olympos_kek_name: olympos-kek
 olympos_manifest_key_name: olympos-manifest
+olympos_report_signing_key_name: olympos-report-signing
 olympos_hmac_secret_name: olympos-hmac
 olympos_client_secret_name: olympos-oidc-client-secret
 

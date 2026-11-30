@@ -1,7 +1,7 @@
 # olympos-ansible
 
 Installs an Olympos server (systemd package) on one VM, together with the Azure resources it needs: Key Vault,
-KEK, manifest key and HMAC key, a server identity, the Entra app registration and the admin assignments. Give it a release
+KEK, signing keys and HMAC key, a server identity, the Entra app registration and the admin assignments. Give it a release
 tag, the VM's address and the admins' Entra object IDs; it ends with a server that answers `/readyz`. The server signs in
 with Entra ID: the config it writes sets `auth.mode: entra` explicitly, because since Olympos v0.5 the server's default is
 local accounts. Local accounts are not supported by this installer yet. Running
@@ -290,14 +290,18 @@ and a new KEK makes stored credentials and self backups unreadable:
 - the Key Vault key `olympos-kek`
 - the Key Vault key `olympos-manifest` (EC P-256; it signs the manifests of native ClickHouse backups, and a
   manifest verifies only with the key version that signed it)
+- the Key Vault key `olympos-report-signing` (EC P-256; from Olympos v0.6 it signs the manifests of archived
+  reports, which verify only with the key version that signed them)
 - the Key Vault secret `olympos-hmac`
 - the Entra client secret `olympos-oidc-client-secret`
 
 If a key is missing while the VM already has an Olympos database with data, or if a key is deleted but
-recoverable, the run stops and prints the recover command instead of creating a new one. `olympos-manifest` is the
-exception to the first rule: it is created next to existing data too, since a server installed before Olympos
-v0.4 never had it and a new one only signs the backups taken from then on. A deleted but recoverable one still
-stops the run. The server identity gets *Key Vault Crypto User* on both keys.
+recoverable, the run stops and prints the recover command instead of creating a new one. The two signing keys,
+`olympos-manifest` and `olympos-report-signing`, are the exception to the first rule: they are created next to
+existing data too, since a server installed before Olympos v0.4 (v0.6) never had them and a new one only signs
+what is written from then on. A deleted but recoverable one still stops the run. The server identity gets
+*Key Vault Crypto User* on all three keys. Servers before v0.6 do not use `olympos-report-signing`; it is created
+anyway, so an upgrade to v0.6 needs no Azure change.
 
 `/etc/olympos/config.yaml` is the opposite of these four: the playbook owns it and renders it on every
 run. Do not edit it by hand; put extra settings in `olympos_extra_config`.

@@ -1,7 +1,7 @@
 ---
 # What the server's identity may do, as in deploy/bicep/keyvault.bicep: Key Vault Crypto User on the keys
-# olympos-kek and olympos-manifest (keys/sign and keys/get; keys/verify is not needed) and Key Vault Secrets
-# Officer on the vault. Then the Microsoft Graph app role
+# olympos-kek, olympos-manifest and olympos-report-signing (keys/sign and keys/get; keys/verify is not needed) and
+# Key Vault Secrets Officer on the vault. Then the Microsoft Graph app role
 # User.ReadBasic.All for the server's identity, and tenant-wide admin consent for the sign-in app's delegated
 # scopes. Those two need an Entra admin role; without it the run continues and prints the command to hand
 # to an admin.
@@ -15,7 +15,10 @@
         pending: "{{ ansible_check_mode and (olympos_kv_new or not olympos_kek_exists) }}"
       - role: "{{ olympos_role_crypto_user }}"
         scope: "{{ olympos_kv_id }}/keys/{{ olympos_manifest_key_name }}"
-        pending: "{{ ansible_check_mode and (olympos_kv_new or not olympos_manifest_key_exists) }}"
+        pending: "{{ ansible_check_mode and (olympos_kv_new or olympos_manifest_key_name in olympos_signing_keys_missing) }}"
+      - role: "{{ olympos_role_crypto_user }}"
+        scope: "{{ olympos_kv_id }}/keys/{{ olympos_report_signing_key_name }}"
+        pending: "{{ ansible_check_mode and (olympos_kv_new or olympos_report_signing_key_name in olympos_signing_keys_missing) }}"
       - role: "{{ olympos_role_secrets_officer }}"
         scope: "{{ olympos_kv_id }}"
         pending: "{{ ansible_check_mode and olympos_kv_new }}"

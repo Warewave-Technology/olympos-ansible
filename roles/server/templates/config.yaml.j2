@@ -3,12 +3,15 @@
   built as a dict, deep-merged with olympos_extra_config and written as YAML. Optional keys appear only
   when their variable is set. auth.mode is entra, always written: this installer sets up Entra ID sign-in,
   and since Olympos v0.5 the server's default is local accounts (older servers ignore the key).
+  keyVault.reportSigningKeyName and reports.typstBin (the typst of the package) are Olympos v0.6 keys;
+  older servers ignore them too.
 #}
 {%- set key_vault = {
       'provider': 'azure',
       'name': olympos_kv_name,
       'kekName': olympos_kek_name,
       'manifestKeyName': olympos_manifest_key_name,
+      'reportSigningKeyName': olympos_report_signing_key_name,
       'hmacSecretName': olympos_hmac_secret_name,
       'managedIdentityClientID': (olympos_identity_client_id if olympos_azure_vm | bool else ''),
     }
@@ -46,6 +49,9 @@
       'security': {
         'trivyBin': '/usr/lib/olympos/bin/trivy',
         'trivyCacheDir': olympos_state_dir ~ '/trivy-cache',
+      },
+      'reports': {
+        'typstBin': '/usr/lib/olympos/bin/typst',
       },
     }
     | combine({'slack': {'botTokenRef': olympos_slack_bot_token_ref}} if olympos_slack_bot_token_ref | length > 0 else {})

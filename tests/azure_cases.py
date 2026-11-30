@@ -204,6 +204,7 @@ def check_fresh_world(state, v, facts, ctx, graph_rights=True, consent=None):
             "server lacks Crypto User on the key")
     assert_(len(has_ra(state, sp_principal, SECRETS_OFFICER, kv_id)) == 1, "server lacks Secrets Officer on vault")
     check_manifest_key(state, v, facts, ctx)
+    check_report_signing_key(state, v, facts, ctx)
     graph_role = [r for r in state["app_role_assignments"]
                   if r["principalId"] == sp_principal and r["resourceId"] == g["id"]]
     grants = [x for x in state["grants"] if x["clientId"] == sp["id"] and x["resourceId"] == g["id"]
@@ -227,19 +228,29 @@ def check_fresh_world(state, v, facts, ctx, graph_rights=True, consent=None):
             "sign-in app's service principal got an app role")
 
 
-def check_manifest_key(state, v, facts, ctx):
-    """olympos-manifest (docs/install.md, "The manifest key"): EC P-256 for sign and verify, never rotated, and
-    the server identity holds Key Vault Crypto User on it."""
+def check_signing_key(state, v, name):
+    """A signing key: EC P-256 for sign and verify, never rotated, and the server identity holds Key Vault
+    Crypto User on it."""
     kv = state["vaults"][v["azure_key_vault_name"]]
     kv_id = "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.KeyVault/vaults/{}".format(
         v["azure_subscription_id"], kv["resourceGroup"], kv["name"])
-    key = kv["keys"].get("olympos-manifest")
-    assert_(key is not None, "olympos-manifest missing")
+    key = kv["keys"].get(name)
+    assert_(key is not None, "{} missing".format(name))
     assert_(key.get("kty") == "EC" and key.get("curve") == "P-256" and key.get("ops") == ["sign", "verify"],
-            "olympos-manifest parameters wrong: {}".format(key))
-    assert_(len(key["versions"]) == 1, "olympos-manifest has {} versions (rotated!)".format(len(key["versions"])))
-    assert_(len(has_ra(state, server_principal(state, v), CRYPTO_USER, kv_id + "/keys/olympos-manifest")) == 1,
-            "server lacks Crypto User on olympos-manifest")
+            "{} parameters wrong: {}".format(name, key))
+    assert_(len(key["versions"]) == 1, "{} has {} versions (rotated!)".format(name, len(key["versions"])))
+    assert_(len(has_ra(state, server_principal(state, v), CRYPTO_USER, kv_id + "/keys/" + name)) == 1,
+            "server lacks Crypto User on {}".format(name))
+
+
+def check_manifest_key(state, v, facts, ctx):
+    """olympos-manifest (Olympos docs/install.md, "The manifest key") signs native ClickHouse backup manifests."""
+    check_signing_key(state, v, "olympos-manifest")
+
+
+def check_report_signing_key(state, v, facts, ctx):
+    """olympos-report-signing (Olympos v0.6) signs the manifests of archived reports."""
+    check_signing_key(state, v, "olympos-report-signing")
 
 
 def check_no_graph_role(state, v, facts, ctx):
@@ -416,6 +427,7 @@ CHECKS = {
     "nothing_created": check_nothing_created,
     "secrets_untouched": check_secrets_untouched,
     "manifest_key": check_manifest_key,
+    "report_signing_key": check_report_signing_key,
     "adopted_app": check_adopted_app,
 }
 
