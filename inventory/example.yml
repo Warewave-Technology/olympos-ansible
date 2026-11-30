@@ -62,6 +62,8 @@ all:
           # olympos_target_ca_path: ~/secrets/target-ca.pem  # CA bundle on the control node -> targetTLS.caBundleFile
           # olympos_kv_references: []       # extra Key Vault references passed through to the config
           # olympos_extra_config: {}        # dict deep-merged into the `olympos:` section of config.yaml
+          #                                 # (auth.mode is not a variable: config.yaml always has auth.mode: entra,
+          #                                 # since Olympos v0.5 defaults to local accounts, which this installer does not set up)
           # olympos_skip_check_config: false  # skip `olympos-server check-config -db` after install
 
           # --- Recover (recover.yml only, README › Recover a lost server) ---
