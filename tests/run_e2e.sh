@@ -4,7 +4,7 @@
 #   tests/run_e2e.sh                 both distros
 #   tests/run_e2e.sh rocky           only these
 #   OLYMPOS_E2E_OLD=v0.4.1 OLYMPOS_E2E_NEW=v0.5.0 tests/run_e2e.sh
-#                                    other releases (default: v0.1.0-rc.4 and v0.1.0); NEW must be newer
+#                                    other releases (default: v0.5.0 and v0.6.0); NEW must be newer
 # Needs docker, ansible with community.docker, cosign (OLYMPOS_COSIGN_BIN, default: cosign), openssl,
 # python3 and network access (GitHub releases, apt.postgresql.org / download.postgresql.org). The first
 # run downloads the OLD and NEW packages of the machine's architecture (about 200 MB each)
@@ -16,7 +16,8 @@
 #   2  OLD  -e olympos_skip_check_config=true: the service starts and logs "load hmac key"; on Rocky,
 #           firewalld (running in that container) has 443/tcp and 8443/tcp open
 #   3  NEW  upgrade: a pre-upgrade dump of the OLD database, the new version installed; from v0.5 on,
-#           check-config by hand has no auth.mode warning and the server logs sign-in mode entra
+#           check-config by hand has no auth.mode warning and the server logs sign-in mode entra; from v0.6 on,
+#           the olympos user runs the packaged Typst and check-config has no reports.typstBin warning
 #   4  OLD  downgrade: refused ("downgrades are not supported"), nothing changed
 #   5  NEW  idempotency: PLAY RECAP shows changed=0
 # The containers (olympos-ans-e2e-*), their images and the temporary files are removed on exit, also on
@@ -41,8 +42,8 @@ done
 cosign_bin="${OLYMPOS_COSIGN_BIN:-cosign}"
 "$cosign_bin" version >/dev/null 2>&1 || { echo "cannot run cosign ($cosign_bin): install it or set OLYMPOS_COSIGN_BIN" >&2; exit 2; }
 
-old="${OLYMPOS_E2E_OLD:-v0.1.0-rc.4}"
-new="${OLYMPOS_E2E_NEW:-v0.1.0}"
+old="${OLYMPOS_E2E_OLD:-v0.5.0}"
+new="${OLYMPOS_E2E_NEW:-v0.6.0}"
 # The package version of a release tag: v0.1.0-rc.4 -> 0.1.0~rc.4-1 (deb and rpm alike).
 pkg_of() { local v="${1#v}"; printf '%s-1' "${v/-rc/~rc}"; }
 # at_least <tag> <tag>: the first is the second or newer (an rc counts as its release).
@@ -287,6 +288,14 @@ PY
     say "  log:  $(grep 'sign-in mode' <<<"$journal" | tail -1 | cut -c1-200)"
     check "the server logs sign-in mode entra" bash -c 'grep "sign-in mode" <<<"$1" | grep -q entra' _ "$journal"
     check "the server log has no auth.mode warning" bash -c '! grep -qF "auth.mode is local" <<<"$1"' _ "$journal"
+  fi
+  # Since v0.6 the package ships Typst for the report PDFs; without reports.typstBin pointing at it check-config
+  # warns and no report can be archived.
+  if at_least "$new" v0.6.0; then
+    typst="$(vm runuser -u olympos -- /usr/lib/olympos/bin/typst --version 2>&1 || true)"
+    say "  typst: $(head -1 <<<"$typst")"
+    check "the olympos user runs /usr/lib/olympos/bin/typst" grep -q '^typst ' <<<"$typst"
+    check "check-config by hand has no reports.typstBin warning" bash -c '! grep -qF "reports.typstBin" <<<"$1"' _ "$cc"
   fi
   dumps_before="$(vm sh -c 'ls /var/lib/olympos/pre-upgrade | wc -l')"
 

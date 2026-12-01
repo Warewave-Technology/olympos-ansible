@@ -77,7 +77,9 @@ server that answers `/readyz`. Running it again with a newer tag upgrades.
 ## Non-goals
 
 - Backup storage (`backup-storage.bicep`), destinations, Slack channels and routes: done in the UI later.
-  (The Slack bot token reference and the dead man's switch URL are config keys and are covered above.)
+  (The Slack bot token reference and the dead man's switch URL are config keys and are covered above.) That
+  includes the `report` lifecycle tier of Olympos v0.6 (`reportDays`) and its email settings (*Settings › Email*,
+  or the `email` block through `olympos_extra_config`).
 - NSG rules, DNS records, the VNet and subnet (firewalld on the VM: see *VM provisioning*). Creating the VM itself was added later, opt-in
   (below, *VM provisioning*).
 - Agents in clusters.

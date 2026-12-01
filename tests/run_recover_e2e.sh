@@ -4,7 +4,7 @@
 #   tests/run_recover_e2e.sh                 both distros
 #   tests/run_recover_e2e.sh ubuntu          only these
 #   OLYMPOS_E2E_VERSION=v0.5.0 tests/run_recover_e2e.sh
-#                                            another release (default: v0.1.0)
+#                                            another release (default: v0.6.0)
 # Needs what tests/run_e2e.sh needs (docker, ansible with community.docker, cosign, openssl, python3, network
 # access for the release and PGDG). The Azure side is the fake az (tests/fake_az), storage accounts included;
 # no real Azure. Per distro, with olympos_azure_vm: false and olympos_skip_check_config: true (the fake vault
@@ -38,7 +38,7 @@ done
 cosign_bin="${OLYMPOS_COSIGN_BIN:-cosign}"
 "$cosign_bin" version >/dev/null 2>&1 || { echo "cannot run cosign ($cosign_bin): install it or set OLYMPOS_COSIGN_BIN" >&2; exit 2; }
 
-version="${OLYMPOS_E2E_VERSION:-v0.1.0}"
+version="${OLYMPOS_E2E_VERSION:-v0.6.0}"
 
 distros=("$@")
 [ ${#distros[@]} -gt 0 ] || distros=(ubuntu rocky)

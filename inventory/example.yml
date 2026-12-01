@@ -10,7 +10,7 @@ all:
           ansible_user: azureuser           # SSH user with sudo rights (the admin user of a VM the playbook creates)
 
           # --- Release ---
-          olympos_version: v0.1.0           # release tag to install; a newer tag than the VM has upgrades it
+          olympos_version: v0.6.0           # release tag to install; a newer tag than the VM has upgrades it
 
           # --- Server identity ---
           olympos_azure_vm: true            # true: user-assigned managed identity on an Azure VM; false: service principal

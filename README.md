@@ -177,10 +177,11 @@ tests/run_recover_e2e.sh                                           # recover.yml
 ```
 
 The two `run_*e2e.sh` scripts start systemd containers (`docker`, `community.docker`) and download the release
-packages and PostgreSQL from the internet; each takes a while. By default they install v0.1.0-rc.4 and upgrade to
-v0.1.0 (`run_recover_e2e.sh`: v0.1.0). Other releases:
-`OLYMPOS_E2E_OLD=v0.4.1 OLYMPOS_E2E_NEW=v0.5.0 tests/run_e2e.sh` and `OLYMPOS_E2E_VERSION=v0.5.0 tests/run_recover_e2e.sh`.
-From v0.5 on, the upgrade step also checks that check-config and the server's log carry no `auth.mode` warning.
+packages and PostgreSQL from the internet; each takes a while. By default they install v0.5.0 and upgrade to
+v0.6.0 (`run_recover_e2e.sh`: v0.6.0). Other releases:
+`OLYMPOS_E2E_OLD=v0.1.0-rc.4 OLYMPOS_E2E_NEW=v0.1.0 tests/run_e2e.sh` and `OLYMPOS_E2E_VERSION=v0.5.0 tests/run_recover_e2e.sh`.
+From v0.5 on, the upgrade step also checks that check-config and the server's log carry no `auth.mode` warning;
+from v0.6 on, that the `olympos` user runs the packaged Typst and check-config has no `reports.typstBin` warning.
 
 ## Upgrade
 
@@ -189,6 +190,37 @@ checks the free space on `/var/lib/olympos` and writes a dump to
 `/var/lib/olympos/pre-upgrade/<old-version>-<UTC timestamp>.dump`. If the dump fails, the run stops before the
 package changes. Old dumps are not deleted. A tag older than the installed version stops the run (no
 downgrades).
+
+The first start of v0.6 runs migrations 00037 to 00042 and then fills the new daily metrics table from the
+existing data, in the background. The server is ready before that ends, so the run's wait for `/readyz` is the
+usual one; the first reports come from the filled table.
+
+## Scheduled reports (Olympos v0.6)
+
+What the playbook sets up for them:
+
+- the Key Vault key `olympos-report-signing` and *Key Vault Crypto User* on it for the server identity
+  ([What is never rotated](#what-is-never-rotated));
+- in `config.yaml`, `keyVault.reportSigningKeyName: olympos-report-signing` and
+  `reports.typstBin: /usr/lib/olympos/bin/typst`, the Typst the package ships. Without it no report PDF can be
+  made, and a report is archived and sent only with its PDF.
+
+What it leaves to you:
+
+- **The report tier of the archive destination.** Archived reports carry `olympos-tier=report` and are kept 2557
+  days (7 years, `reports.archiveRetentionYears`). The playbook creates no backup storage: on Azure, deploy
+  Olympos's `deploy/bicep/backup-storage.bicep`, whose `reportDays` (default 2557) adds the lifecycle rule; on S3,
+  add the `report` lifecycle rule of Olympos's S3 guide.
+- **Email.** Set the mail server in *Settings › Email* in the UI, or put the `email` block in
+  `olympos_extra_config` (the password as a `kv://` reference in `email.smtp.passwordRef`; see Olympos's
+  `docs/configuration.md`). The VM needs outbound access to the mail server on 587 (STARTTLS) or 465 (implicit
+  TLS): allow it in the subnet's NSG, the playbook manages no firewall for it. SPF, DKIM and DMARC for the sender's
+  domain are set on the mail side.
+- **Slack.** To post the PDF, the Slack app needs the bot scope `files:write` (reinstall the app in the workspace
+  after adding it), and an admin ticks *May carry reports* on the channels in *Settings › Notifications*.
+
+The other report keys (`reports.archiveRetentionYears`, `reports.maxDefinitions`, `reports.maxDefinitionsPerOwner`)
+keep the server's defaults unless you set them in `olympos_extra_config`.
 
 ## Recover a lost server
 
@@ -282,6 +314,11 @@ from the same empty database. It refuses to run:
 After the recovery, upgrades go through `site.yml` as usual. `site.yml` supports only the local database: a
 server on an external database is upgraded by hand for now.
 
+Scheduled reports (v0.6) after a recovery: reports archived before the dump are viewed as before, as long as every
+version of `olympos-report-signing` is kept. Reports whose period ended after the dump are made again, marked late;
+where the earlier report's objects are still in the archive, the new one cannot overwrite them and its archive
+fails with `report.archive_failed` (Olympos's `docs/restore-olympos.md`, "Scheduled reports after a restore").
+
 ## What is never rotated
 
 These are created only when absent. A re-run never replaces them, because a new HMAC key breaks stored state
@@ -301,9 +338,11 @@ recoverable, the run stops and prints the recover command instead of creating a 
 existing data too, since a server installed before Olympos v0.4 (v0.6) never had them and a new one only signs
 what is written from then on. A deleted but recoverable one still stops the run. The server identity gets
 *Key Vault Crypto User* on all three keys. Servers before v0.6 do not use `olympos-report-signing`; it is created
-anyway, so an upgrade to v0.6 needs no Azure change.
+anyway, so an upgrade to v0.6 needs no Azure change. Keep every version of it enabled for as long as reports are
+archived (7 years by default): a report it signed is refused once its version is disabled or deleted. The
+playbook never adds, disables or deletes key versions.
 
-`/etc/olympos/config.yaml` is the opposite of these four: the playbook owns it and renders it on every
+`/etc/olympos/config.yaml` is the opposite of these: the playbook owns it and renders it on every
 run. Do not edit it by hand; put extra settings in `olympos_extra_config`.
 
 ## What happens to Azure objects that already exist
