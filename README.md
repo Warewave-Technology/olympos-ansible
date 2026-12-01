@@ -46,8 +46,9 @@ Azure rights of the signed-in account:
 
 Target VM: SSH access with a sudo-capable user and Python. Supported: Ubuntu 22.04/24.04, Debian 12,
 Rocky/Alma 9. When firewalld runs on the VM, the server role opens the UI port and 8443 in it; nothing else on
-the host firewall is touched. The playbook creates the VM only with `azure_vm_create`, and never DNS records,
-NSG rules, VNets or subnets.
+the host firewall is touched. The playbook creates the VM only with `azure_vm_create`, and never NSG rules, VNets,
+subnets or DNS records, except the private DNS zone and record of the report storage account with
+`olympos_report_archive: blob` ([Blob](#blob)).
 
 ## Run
 
@@ -172,6 +173,8 @@ tests/run_azure_cases.sh                                           # the azure r
 tests/run_azure_cases.sh --cases tests/recover_cases.json          # recover_azure and recover_backup
 tests/run_azure_cases.sh --cases tests/vm_cases.json               # vm.yml (create or adopt the VM)
 tests/run_azure_cases.sh --cases tests/server_reach_cases.json     # the server role's Key Vault check
+tests/run_azure_cases.sh --cases tests/report_storage_cases.json   # the azure role with olympos_report_archive: blob
+tests/run_azure_cases.sh --cases tests/report_reach_cases.json     # the server role's check of the report storage
 tests/run_e2e.sh                                                   # site.yml on Ubuntu and Rocky containers
 tests/run_recover_e2e.sh                                           # recover.yml on Ubuntu and Rocky containers
 ```
@@ -207,10 +210,8 @@ What the playbook sets up for them:
 
 What it leaves to you:
 
-- **The report tier of the archive destination.** Archived reports carry `olympos-tier=report` and are kept 2557
-  days (7 years, `reports.archiveRetentionYears`). The playbook creates no backup storage: on Azure, deploy
-  Olympos's `deploy/bicep/backup-storage.bicep`, whose `reportDays` (default 2557) adds the lifecycle rule; on S3,
-  add the `report` lifecycle rule of Olympos's S3 guide.
+- **The archive destination in Olympos**, once, in the UI ([Where reports are archived](#where-reports-are-archived)).
+  The playbook prepares the directory or the storage account; Olympos keeps its destinations in its database.
 - **Email.** Set the mail server in *Settings › Email* in the UI, or put the `email` block in
   `olympos_extra_config` (the password as a `kv://` reference in `email.smtp.passwordRef`; see Olympos's
   `docs/configuration.md`). The VM needs outbound access to the mail server on 587 (STARTTLS) or 465 (implicit
@@ -221,6 +222,79 @@ What it leaves to you:
 
 The other report keys (`reports.archiveRetentionYears`, `reports.maxDefinitions`, `reports.maxDefinitionsPerOwner`)
 keep the server's defaults unless you set them in `olympos_extra_config`.
+
+### Where reports are archived
+
+Every report is archived to a destination before it is viewed or sent, and kept there as signed evidence. Where
+that is, is `olympos_report_archive`:
+
+| Value | What the playbook does |
+|---|---|
+| `local` (default) | On the VM: the directory `/var/lib/olympos/nfs/reports` (`olympos_report_archive_dir`), `olympos:olympos`, 0750. Olympos offers every directory below `/var/lib/olympos/nfs` as an NFS mount, so this one is the mount `reports`; whether it is a real NFS share or local disk makes no difference to Olympos. Nothing in Azure. |
+| `blob` | In Azure: a storage account for reports, its private endpoint and DNS, the lifecycle rule and the server's role ([Blob](#blob)). On the VM: a check that the account resolves to its private endpoint and answers. No local directory. |
+
+**The one step in Olympos**, by a global admin, after the run: *Settings › Destinations › Add destination*.
+
+- `local`: kind **NFS**, mount **reports**, any sub-path (the dialog suggests `olympos`). The destination test warns
+  that the server can delete there: on a filesystem it owns the files, which is expected.
+- `blob`: kind **Azure Blob**, the account `azure_report_storage_account`, the container `azure_report_container`
+  (`olympos-reports`), authentication **Managed identity**.
+
+Then pick that destination under *Archive* in each report's editor.
+
+**How long reports are kept.** Olympos deletes no archived report: keeping and deleting them is the storage's job,
+for at least `reports.archiveRetentionYears` (7 years, 2557 days). `olympos_report_archive_days` (default 2557, never
+less than that) is how long:
+
+- `local`: forever, unless you set `olympos_report_archive_cleanup: true`. Then a daily timer
+  (`olympos-report-cleanup.timer`, as the user `olympos`) deletes the report files older than
+  `olympos_report_archive_days`, those whose `.tags.json` says `"olympos-tier":"report"` below a `reports/`
+  directory, and nothing else. Olympos refuses to show a report whose files are gone. Off by default; a run with
+  it off again removes the timer, never the reports.
+- `blob`: the lifecycle rule `olympos-report` deletes a report `olympos_report_archive_days` after it was written.
+  The container has no immutability policy (the owner's choice, 2026-12-01): as Olympos's install guide says, a
+  compromised server could then overwrite a report; the signature shows it, and the original is kept as a previous
+  version for a day and soft-deleted for 30 more.
+
+**The local archive lives on the VM's OS disk**, next to PostgreSQL. `olympos-self` backups hold the database,
+not the archive: after a recovery to a new VM, `recover.yml` makes an empty `reports` directory, and the reports
+archived on the old disk cannot be viewed until their files are back at the same path.
+
+**Moving to blob later.** Olympos records each archived report's destination and path, and always reads it from
+there. Running with `olympos_report_archive: blob` and choosing the Azure Blob destination in the report editors
+sends new reports to blob; the old ones stay readable from the local directory, which the playbook never deletes.
+Copying the old files to the storage account does not move them as far as Olympos is concerned: it still reads them
+from the disk. Keep the directory and its NFS destination for as long as those reports are to be viewed.
+
+#### Blob
+
+Variables: `azure_report_storage_account` (required: 3-24 lowercase letters and digits, unique in Azure),
+`azure_report_container` (default `olympos-reports`), `azure_report_subnet_id` (the subnet of the private endpoint,
+in the VM's VNet; default `azure_vm_subnet_id`) and `azure_report_dns_zone_id` (optional, below). The playbook
+creates what is missing, with the settings of Olympos's `deploy/bicep/backup-storage.bicep`, all in
+`azure_resource_group`:
+
+- the account: StorageV2, ZRS, public network access off, no shared key, no anonymous access, TLS 1.2, HTTPS only;
+  versioning, and 30 days soft delete of blobs and containers;
+- the container, plain (no immutability policy);
+- the lifecycle rules `olympos-report` (`olympos-tier=report`, `olympos_report_archive_days`) and
+  `olympos-previous-versions` (previous versions after 1 day); other rules of the account are kept;
+- the custom role `Olympos Report Writer (<account>)` (read, write and tag, no delete), assignable in
+  `azure_resource_group`, assigned to the server identity on the container;
+- the private endpoint `<account>-blob-pe` in `azure_report_subnet_id`, the private DNS zone
+  `privatelink.blob.core.windows.net` linked to the VNet, and the endpoint's DNS record in it (a zone group);
+- the lock `olympos-reports-cannot-delete` (CanNotDelete) on the account.
+
+An existing account is adopted only with that hardening (the run stops and names what is off before any Azure
+write), and never changed, except for what the list adds. A VNet can be linked to one zone of that name only: if
+yours already is (a hub zone), set `azure_report_dns_zone_id` to that zone's resource ID; the endpoint's record is
+then written there, and the zone's links stay yours. The VM must resolve through Azure's DNS (168.63.129.16), or a
+DNS server that forwards to it, to see the private address.
+
+Rights of the signed-in account, besides those under [Prerequisites](#prerequisites): Contributor on
+`azure_resource_group` covers the account, the endpoint and the zone; `subnets/join/action` on the subnet and
+`virtualNetworks/join/action` on its VNet, for the endpoint and the zone link (*Network Contributor* on the VNet);
+*Owner* or *User Access Administrator* on `azure_resource_group` for the custom role, its assignment and the lock.
 
 ## Recover a lost server
 

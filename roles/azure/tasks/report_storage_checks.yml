@@ -1,0 +1,90 @@
+---
+# olympos_report_archive: blob, the read-only half: before any Azure write of the role, so a stop here changes
+# nothing. The subnet of the private endpoint must exist; an existing storage account must already have the
+# settings of deploy/bicep/backup-storage.bicep that the playbook never changes on an existing account, and a
+# missing one needs a free name. tasks/report_storage.yml does the rest.
+- name: Look up the subnet of the report storage's private endpoint
+  ansible.builtin.command:
+    argv: [az, network, vnet, subnet, show, --ids, "{{ azure_report_subnet_id }}", --subscription, "{{ azure_subscription_id }}",
+           --output, json]
+  register: olympos_az_report_subnet
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Stop when the subnet cannot be read
+  ansible.builtin.fail:
+    msg: >-
+      Could not read the subnet azure_report_subnet_id ({{ azure_report_subnet_id }}):
+      {{ olympos_az_report_subnet.stderr | olympos_az_error }}. The private endpoint of the report storage account goes
+      into an existing subnet of the VM's VNet; the playbook never creates one.
+  when: olympos_az_report_subnet.rc != 0
+
+- name: Look up the VNet of the subnet
+  ansible.builtin.command:
+    argv: [az, network, vnet, show, --ids, "{{ olympos_report_vnet_id }}", --subscription, "{{ azure_subscription_id }}",
+           --output, json]
+  vars:
+    olympos_report_vnet_id: "{{ azure_report_subnet_id | regex_replace('(?i)/subnets/[^/]+/?$', '') }}"
+  register: olympos_az_report_vnet
+  changed_when: false
+  check_mode: false
+
+- name: Look up the report storage account
+  ansible.builtin.command:
+    argv: [az, storage, account, show, --name, "{{ azure_report_storage_account }}", --resource-group, "{{ azure_resource_group }}",
+           --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_report_sa_show
+  changed_when: false
+  check_mode: false
+  failed_when: >-
+    olympos_az_report_sa_show.rc != 0
+    and olympos_az_report_sa_show.stderr is not search('[(](ResourceNotFound|ResourceGroupNotFound)[)]')
+
+- name: Record what the report storage checks found
+  ansible.builtin.set_fact:
+    olympos_report_vnet: "{{ olympos_az_report_vnet.stdout | from_json }}"
+    olympos_report_sa_new: "{{ olympos_az_report_sa_show.rc != 0 }}"
+    olympos_report_sa: "{{ olympos_az_report_sa_show.stdout | from_json if olympos_az_report_sa_show.rc == 0 else {} }}"
+
+# The name of a storage account is unique in all of Azure: it may belong to another subscription.
+- name: Check that the report storage account name is free
+  ansible.builtin.command:
+    argv: [az, storage, account, check-name, --name, "{{ azure_report_storage_account }}", --subscription, "{{ azure_subscription_id }}",
+           --output, json]
+  register: olympos_az_report_sa_name
+  changed_when: false
+  check_mode: false
+  when: olympos_report_sa_new
+
+- name: Stop when the report storage account name is taken
+  ansible.builtin.fail:
+    msg: >-
+      There is no storage account {{ azure_report_storage_account }} in {{ azure_resource_group }}, and the name cannot be
+      used for a new one: {{ (olympos_az_report_sa_name.stdout | from_json).message | default('') }} Storage account
+      names are unique in all of Azure. Choose another azure_report_storage_account.
+  when: olympos_report_sa_new and not (olympos_az_report_sa_name.stdout | from_json).nameAvailable | bool
+
+- name: Stop when the existing report storage account lacks the hardening of backup-storage.bicep
+  ansible.builtin.fail:
+    msg: >-
+      The storage account {{ azure_report_storage_account }} exists, but {{ olympos_report_sa_problems | join('; ') }}.
+      The playbook never changes an existing account: fix it yourself (az storage account update --name
+      {{ azure_report_storage_account }} --resource-group {{ azure_resource_group }} with the options named), or choose
+      another azure_report_storage_account.
+  vars:
+    olympos_report_sa_problems: >-
+      {{ ([] if olympos_report_sa.kind | default('') == 'StorageV2'
+          else ['its kind is ' ~ olympos_report_sa.kind | default('?') ~ ', not StorageV2 (a new account is needed)'])
+         + ([] if not olympos_report_sa.isHnsEnabled | default(false)
+            else ['it has a hierarchical namespace, which has no blob index tags (a new account is needed)'])
+         + ([] if olympos_report_sa.publicNetworkAccess | default('') == 'Disabled'
+            else ['public network access is not disabled (--public-network-access Disabled)'])
+         + ([] if olympos_report_sa.allowSharedKeyAccess is sameas false
+            else ['shared key access is allowed (--allow-shared-key-access false)'])
+         + ([] if olympos_report_sa.allowBlobPublicAccess is sameas false
+            else ['anonymous blob access is allowed (--allow-blob-public-access false)'])
+         + ([] if olympos_report_sa.minimumTlsVersion | default('') == 'TLS1_2'
+            else ['the minimum TLS version is not 1.2 (--min-tls-version TLS1_2)'])
+         + ([] if olympos_report_sa.enableHttpsTrafficOnly | default(false) else ['plain HTTP is allowed (--https-only true)']) }}
+  when: not olympos_report_sa_new and olympos_report_sa_problems | length > 0

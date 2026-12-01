@@ -2,6 +2,8 @@
 """Runs the azure role against the fake az for every case in tests/azure_cases.json, or the recover roles for
 every case in tests/recover_cases.json, or vm.yml for every case in tests/vm_cases.json (--cases).
 
+tests/report_storage_cases.json runs the azure role with olympos_report_archive: blob.
+
 Started by tests/run_azure_cases.sh (which puts tests/fake_az first on PATH). Python 3 standard library
 only. Usage: tests/run_azure_cases.sh [--cases tests/recover_cases.json] [--keep] [case-name ...]
 """
@@ -36,6 +38,11 @@ WRITE_COMMANDS = {
     ("ad", "app", "create"), ("ad", "app", "update"), ("ad", "app", "permission", "add"),
     ("ad", "app", "permission", "admin-consent"), ("ad", "app", "credential", "reset"),
     ("ad", "sp", "create"), ("ad", "sp", "update"), ("vm", "create"), ("vm", "run-command", "invoke"),
+    ("storage", "account", "create"), ("storage", "account", "blob-service-properties", "update"),
+    ("storage", "container-rm", "create"), ("storage", "account", "management-policy", "create"),
+    ("role", "definition", "create"), ("network", "private-endpoint", "create"),
+    ("network", "private-endpoint", "dns-zone-group", "create"), ("network", "private-dns", "zone", "create"),
+    ("network", "private-dns", "link", "vnet", "create"), ("lock", "create"),
 }
 
 
@@ -412,7 +419,65 @@ def check_known_host_written(state, v, facts, ctx):
             "{} does not hold the VM's host key for {}: {}".format(v["olympos_known_hosts_file"], vm["privateIp"], lines))
 
 
+REPORT_DATA_ACTIONS = sorted("Microsoft.Storage/storageAccounts/blobServices/containers/blobs/" + a
+                             for a in ("read", "write", "add/action", "tags/read", "tags/write"))
+
+
+def check_report_storage(state, v, facts, ctx):
+    """olympos_report_archive: blob, as deploy/bicep/backup-storage.bicep for reports."""
+    sub, rg = v["azure_subscription_id"], v["azure_resource_group"]
+    name, container = v["azure_report_storage_account"], v.get("azure_report_container", "olympos-reports")
+    a = state["storage_accounts"].get(name)
+    assert_(a is not None and a.get("resourceGroup") == rg, "report storage account missing")
+    p = a["props"]
+    for k, want in (("kind", "StorageV2"), ("publicNetworkAccess", "Disabled"), ("allowSharedKeyAccess", False),
+                    ("allowBlobPublicAccess", False), ("minimumTlsVersion", "TLS1_2"), ("enableHttpsTrafficOnly", True)):
+        assert_(p.get(k) == want, "account {} is {!r}, expected {!r}".format(k, p.get(k), want))
+    b = a["blob_service"]
+    assert_(b.get("isVersioningEnabled") and b.get("deleteRetention", 0) >= 30 and b.get("containerDeleteRetention", 0) >= 30,
+            "versioning or soft delete off: {}".format(b))
+    assert_(container in a["container_props"], "container {} missing".format(container))
+    rules = {r["name"]: r for r in a["policy"]["rules"]}
+    rep = rules.get("olympos-report")
+    assert_(rep is not None, "lifecycle rule olympos-report missing")
+    assert_(rep["definition"]["filters"]["blobIndexMatch"] == [{"name": "olympos-tier", "op": "==", "value": "report"}],
+            "olympos-report filters on {}".format(rep["definition"]["filters"]))
+    days = int(v.get("olympos_report_archive_days", 2557))
+    assert_(rep["definition"]["actions"]["baseBlob"]["delete"]["daysAfterCreationGreaterThan"] == days,
+            "olympos-report keeps {} days, expected {}".format(rep["definition"]["actions"], days))
+    prev = rules.get("olympos-previous-versions")
+    assert_(prev is not None and prev["definition"]["filters"]["prefixMatch"] == [container + "/"],
+            "lifecycle rule olympos-previous-versions missing or for another container")
+    for keep in ctx.get("kept_rules", []):
+        assert_(keep in rules, "the account's own lifecycle rule {} was dropped".format(keep))
+    roles = [r for r in state["custom_roles"] if r["roleName"] == "Olympos Report Writer ({})".format(name)]
+    assert_(len(roles) == 1, "{} report writer roles".format(len(roles)))
+    perm = roles[0]["permissions"]
+    assert_(sorted(perm["dataActions"]) == REPORT_DATA_ACTIONS, "role data actions {}".format(perm["dataActions"]))
+    assert_(perm["notDataActions"] == ["Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete"],
+            "role notDataActions {}".format(perm["notDataActions"]))
+    assert_(roles[0]["assignableScopes"] == ["/subscriptions/{}/resourceGroups/{}".format(sub, rg)],
+            "role assignable at {}".format(roles[0]["assignableScopes"]))
+    cid = "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Storage/storageAccounts/{}/blobServices/default/" \
+          "containers/{}".format(sub, rg, name, container)
+    assert_(has_ra(state, server_principal(state, v), roles[0]["name"], cid),
+            "the server identity has no report writer role on the container")
+    pe = state["private_endpoints"].get("{}/{}-blob-pe".format(rg, name))
+    assert_(pe is not None, "private endpoint missing")
+    assert_(pe["subnet"]["id"].lower() == v["azure_report_subnet_id"].lower(), "endpoint in subnet {}".format(pe["subnet"]))
+    zid = v.get("azure_report_dns_zone_id") or \
+        "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/privateDnsZones/privatelink.blob.core.windows.net" \
+        .format(sub, rg)
+    zone = {k.lower(): z for k, z in state["private_dns_zones"].items()}.get(zid.lower())
+    assert_(zone is not None, "private DNS zone {} missing".format(zid))
+    assert_(zone.get("records", {}).get(name) == pe["ip"], "no A record for {} in {}".format(name, zid))
+    vnet = v["azure_report_subnet_id"].rsplit("/subnets/", 1)[0].lower()
+    assert_(vnet in [x.lower() for x in zone["links"]], "the VNet is not linked to {}".format(zid))
+    assert_([lk["level"] for lk in a["locks"]].count("CanNotDelete") >= 1, "no CanNotDelete lock on the account")
+
+
 CHECKS = {
+    "report_storage": check_report_storage,
     "vm_created": check_vm_created,
     "vm_adopted": check_vm_adopted,
     "known_host_written": check_known_host_written,
@@ -623,7 +688,7 @@ def edit_state(state, edits):
 
 def run_case(case, base_vars, base_state, keep, doc):
     tmp = tempfile.mkdtemp(prefix="olympos-azure-{}-".format(case["name"]))
-    ctx = {}
+    ctx = {"kept_rules": case.get("kept_rules", [])}
     repl = {"@TMP@": tmp}
     if "@CERT_PEM@" in json.dumps(case):
         pem, thumb, key_chunks = make_cert(tmp)

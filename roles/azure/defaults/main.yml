@@ -7,6 +7,19 @@ azure_vm_resource_group: "{{ azure_resource_group }}"
 # Client ID (appId) of the Entra sign-in app; when set it wins over azure_app_name.
 azure_app_client_id: ""
 
+# Where scheduled reports (Olympos v0.6) are archived (README › Scheduled reports): local, a directory on the VM
+# (the server role), or blob, a storage account this role creates or adopts (tasks/report_storage.yml).
+olympos_report_archive: local
+# Days an archived report is kept (blob: the lifecycle rule olympos-report). At least reports.archiveRetentionYears.
+olympos_report_archive_days: 2557
+# blob: the storage account (3-24 lowercase letters and digits, unique in Azure) in azure_resource_group, its
+# container, the subnet of its private endpoint (in the VM's VNet) and, optionally, an existing private DNS zone
+# privatelink.blob.core.windows.net (its resource ID) to use instead of one in azure_resource_group.
+azure_report_storage_account: ""
+azure_report_container: olympos-reports
+azure_report_subnet_id: "{{ azure_vm_subnet_id | default('') }}"
+azure_report_dns_zone_id: ""
+
 # Lifetime of the Entra client secret the playbook creates (only when olympos-oidc-client-secret is absent).
 olympos_client_secret_years: 2
 

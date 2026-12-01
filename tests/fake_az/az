@@ -31,6 +31,16 @@ commands answer before the VM has its host key); the ones `vm create` makes have
 `--public-ip-address ""` or `--nsg ""`. `vm run-command invoke` sets "runCommandExtension" on the VM (the real
 one installs the RunCommandLinux extension at its first call).
 
+Report storage (roles/azure/tasks/report_storage*.yml), all through ARM: an account in "storage_accounts" with
+"resourceGroup" is one `az storage account create` made or a case put there, with "props" (the account settings
+the role checks), "blob_service", "container_props" (containers made with container-rm), "policy" (the lifecycle
+rules; a missing one answers "(ManagementPolicyNotFound)", an assumption: the real text is not verified),
+"locks". "taken_storage_names" lists names that belong to someone else. "custom_roles" holds role definitions,
+"private_endpoints" maps "<group>/<name>" to an endpoint (with its zone groups), "private_dns_zones" maps a zone's
+resource ID to {"links": [<VNet ID>], "records": {<account>: <IP>}}; linking a VNet to a second zone of the same
+name fails as Azure refuses overlapping namespaces. FAKE_AZ_FAIL kind "role-lag" answers like a custom role ARM
+does not know yet (RoleDefinitionDoesNotExist).
+
 Errors and exit codes follow the real CLI (azure-cli 2.71, read from its source): az prints
 "ERROR: <message>" on stderr; a 404 from ARM or Key Vault exits 3 with "(<Code>) <message>";
 `az keyvault show --name` without --resource-group exits 1 with "The Vault '<name>' not found within
@@ -482,6 +492,15 @@ def c_secret_set(state, opts, argv, sub):
 
 
 def resolve_scope(state, sub, scope):
+    c = re.match(r"^/subscriptions/([^/]+)/resourceGroups/([^/]+)/providers/Microsoft\.Storage/storageAccounts/([^/]+)"
+                 r"/blobServices/default/containers/([^/]+)$", scope, re.I)
+    if c:
+        if c.group(1) != sub:
+            raise AzError("fake az: unsupported scope {}".format(scope), 2)
+        a = get_sa(state, sub, c.group(2), c.group(3))
+        if c.group(4) not in a.get("container_props", {}):
+            raise arm_not_found("ResourceNotFound", "The container {} was not found.".format(c.group(4)))
+        return
     m = re.match(r"^/subscriptions/([^/]+)/resourceGroups/([^/]+)/providers/Microsoft\.KeyVault/vaults/([^/]+)"
                  r"(?:/keys/([^/]+))?$", scope, re.I)
     if not m or m.group(1) != sub:
@@ -500,7 +519,7 @@ def ra_obj(sub, ra):
             "name": ra["name"], "principalId": ra["principalId"], "principalType": ra["principalType"],
             "roleDefinitionId": "/subscriptions/{}/providers/Microsoft.Authorization/roleDefinitions/{}".format(
                 sub, ra["roleDefinitionGuid"]),
-            "roleDefinitionName": ROLE_NAMES.get(ra["roleDefinitionGuid"], "?"), "scope": ra["scope"]}
+            "roleDefinitionName": ROLE_NAMES.get(ra["roleDefinitionGuid"], "custom"), "scope": ra["scope"]}
 
 
 def c_role_list(state, opts, argv, sub):
@@ -516,7 +535,7 @@ def c_role_create(state, opts, argv, sub):
     role = one(opts, "--role")
     principal = one(opts, "--assignee-object-id")
     ptype = one(opts, "--assignee-principal-type")
-    if role not in ROLE_NAMES:
+    if role not in ROLE_NAMES and role not in [r["name"] for r in state.get("custom_roles", [])]:
         raise AzError("Role '{}' doesn't exist.".format(role), 1)
     if ptype not in ("User", "ServicePrincipal", "Group", "ForeignGroup"):
         raise AzError("argument --assignee-principal-type: invalid choice", 2)
@@ -1032,6 +1051,340 @@ def c_blob_download(state, opts, argv, sub):
     return {"name": one(opts, "--name"), "properties": {"contentLength": os.path.getsize(blob["file"])}}
 
 
+# ---------------------------------------------------------------- report storage (ARM)
+
+def sa_id(sub, rg, name):
+    return "{}/providers/Microsoft.Storage/storageAccounts/{}".format(rg_id(sub, rg), name)
+
+
+def need_rg(state, rg):
+    if rg not in state.get("resource_groups", {}):
+        raise arm_not_found("ResourceGroupNotFound", "Resource group '{}' could not be found.".format(rg))
+
+
+def get_sa(state, sub, rg, name):
+    need_rg(state, rg)
+    a = state.get("storage_accounts", {}).get(name)
+    if a is None or (a.get("resourceGroup") or "").lower() != rg.lower():
+        raise arm_not_found("ResourceNotFound", "The Resource 'Microsoft.Storage/storageAccounts/{}' under resource "
+                            "group '{}' was not found.".format(name, rg))
+    return a
+
+
+def sa_obj(sub, name, a):
+    p = a["props"]
+    return {"id": sa_id(sub, a["resourceGroup"], name), "name": name, "location": a["location"],
+            "resourceGroup": a["resourceGroup"], "kind": p.get("kind", "StorageV2"), "sku": {"name": p.get("sku")},
+            "isHnsEnabled": p.get("isHnsEnabled"), "publicNetworkAccess": p.get("publicNetworkAccess"),
+            "allowSharedKeyAccess": p.get("allowSharedKeyAccess"), "allowBlobPublicAccess": p.get("allowBlobPublicAccess"),
+            "minimumTlsVersion": p.get("minimumTlsVersion"), "enableHttpsTrafficOnly": p.get("enableHttpsTrafficOnly"),
+            "networkRuleSet": {"defaultAction": p.get("defaultAction"), "bypass": p.get("bypass")}}
+
+
+def c_sa_show(state, opts, argv, sub):
+    name = one(opts, "--name")
+    return sa_obj(sub, name, get_sa(state, sub, one(opts, "--resource-group"), name))
+
+
+def c_sa_check_name(state, opts, argv, sub):
+    name = one(opts, "--name")
+    if name in state.get("taken_storage_names", []) or name in state.get("storage_accounts", {}):
+        return {"message": "The storage account named {} is already taken.".format(name), "nameAvailable": False,
+                "reason": "AlreadyExists"}
+    return {"message": None, "nameAvailable": True, "reason": None}
+
+
+def c_sa_create(state, opts, argv, sub):
+    rg = one(opts, "--resource-group")
+    name = one(opts, "--name")
+    need_rg(state, rg)
+    if name in state.get("taken_storage_names", []):
+        raise AzError("(StorageAccountAlreadyTaken) The storage account named {} is already taken.".format(name), 1)
+    if name in state.get("storage_accounts", {}):
+        # The real command would update the account; the role must never send it for an existing one.
+        raise AzError("fake az: storage account create for the existing account {}".format(name), 2)
+    p = {"kind": one(opts, "--kind"), "sku": one(opts, "--sku"), "isHnsEnabled": False,
+         "publicNetworkAccess": one(opts, "--public-network-access"),
+         "allowSharedKeyAccess": tri(opts, "--allow-shared-key-access"),
+         "allowBlobPublicAccess": tri(opts, "--allow-blob-public-access"),
+         "minimumTlsVersion": one(opts, "--min-tls-version"), "enableHttpsTrafficOnly": tri(opts, "--https-only"),
+         "defaultAction": one(opts, "--default-action"), "bypass": one(opts, "--bypass")}
+    a = {"resourceGroup": rg, "location": one(opts, "--location"), "props": p, "containers": {},
+         "container_props": {}, "blob_service": {}, "locks": []}
+    state.setdefault("storage_accounts", {})[name] = a
+    return sa_obj(sub, name, a)
+
+
+def blob_service_obj(a):
+    b = a.get("blob_service", {})
+    return {"isVersioningEnabled": b.get("isVersioningEnabled", False),
+            "deleteRetentionPolicy": {"enabled": b.get("deleteRetention", 0) > 0, "days": b.get("deleteRetention") or None},
+            "containerDeleteRetentionPolicy": {"enabled": b.get("containerDeleteRetention", 0) > 0,
+                                               "days": b.get("containerDeleteRetention") or None}}
+
+
+def c_blob_props_show(state, opts, argv, sub):
+    return blob_service_obj(get_sa(state, sub, one(opts, "--resource-group"), one(opts, "--account-name")))
+
+
+def c_blob_props_update(state, opts, argv, sub):
+    a = get_sa(state, sub, one(opts, "--resource-group"), one(opts, "--account-name"))
+    b = a.setdefault("blob_service", {})
+    if tri(opts, "--enable-versioning") is not None:
+        b["isVersioningEnabled"] = tri(opts, "--enable-versioning")
+    for enable, days, key in (("--enable-delete-retention", "--delete-retention-days", "deleteRetention"),
+                              ("--enable-container-delete-retention", "--container-delete-retention-days",
+                               "containerDeleteRetention")):
+        if tri(opts, enable) is True:
+            d = one(opts, days)
+            if not d.isdigit() or not 1 <= int(d) <= 365:
+                raise AzError("argument {}: invalid value: '{}'".format(days, d), 2)
+            b[key] = int(d)
+        elif days in opts:
+            raise AzError("fake az: {} without {} true".format(days, enable), 2)
+    return blob_service_obj(a)
+
+
+def c_container_rm_show(state, opts, argv, sub):
+    a = get_sa(state, sub, one(opts, "--resource-group"), one(opts, "--storage-account"))
+    name = one(opts, "--name")
+    c = a.get("container_props", {}).get(name)
+    if c is None:
+        raise arm_not_found("ContainerNotFound", "The specified container does not exist.")
+    return {"id": sa_id(sub, a["resourceGroup"], one(opts, "--storage-account")) + "/blobServices/default/containers/"
+            + name, "name": name, "publicAccess": c["publicAccess"]}
+
+
+def c_container_rm_create(state, opts, argv, sub):
+    a = get_sa(state, sub, one(opts, "--resource-group"), one(opts, "--storage-account"))
+    name = one(opts, "--name")
+    if name in a.setdefault("container_props", {}):
+        raise AzError("fake az: container-rm create for the existing container {}".format(name), 2)
+    if one(opts, "--public-access") != "off":
+        raise AzError("fake az: the report container must have --public-access off", 2)
+    a["container_props"][name] = {"publicAccess": "None"}
+    a.setdefault("containers", {}).setdefault(name, {})
+    return c_container_rm_show(state, opts, argv, sub)
+
+
+def floats(obj):
+    """ARM answers the days of lifecycle rules as floats."""
+    if isinstance(obj, dict):
+        return {k: floats(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [floats(v) for v in obj]
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        return float(obj)
+    return obj
+
+
+def c_policy_show(state, opts, argv, sub):
+    name = one(opts, "--account-name")
+    a = get_sa(state, sub, one(opts, "--resource-group"), name)
+    if not a.get("policy"):
+        raise arm_not_found("ManagementPolicyNotFound", "No ManagementPolicy found for account {}".format(name))
+    return {"id": sa_id(sub, a["resourceGroup"], name) + "/managementPolicies/default", "name": "DefaultManagementPolicy",
+            "policy": {"rules": floats(a["policy"]["rules"])}, "lastModifiedTime": "2026-12-01T00:00:00+00:00"}
+
+
+def c_policy_create(state, opts, argv, sub):
+    a = get_sa(state, sub, one(opts, "--resource-group"), one(opts, "--account-name"))
+    try:
+        policy = json.loads(one(opts, "--policy"))
+    except ValueError:
+        raise AzError("Failed to parse string as JSON", 1)
+    names = [r.get("name") for r in policy.get("rules", [])]
+    if len(names) != len(set(names)) or not all(names):
+        raise AzError("(InvalidManagementPolicyRule) Rule names must be present and unique.", 1)
+    for r in policy["rules"]:
+        d = r.get("definition", {})
+        if d.get("filters", {}).get("blobIndexMatch") and ("version" in d.get("actions", {})
+                                                           or "snapshot" in d.get("actions", {})):
+            raise AzError("(InvalidManagementPolicyRule) A rule with blobIndexMatch cannot have version or snapshot "
+                          "actions.", 1)
+    a["policy"] = policy
+    return {"policy": policy}
+
+
+def custom_role_obj(sub, r):
+    return {"id": "/subscriptions/{}/providers/Microsoft.Authorization/roleDefinitions/{}".format(sub, r["name"]),
+            "name": r["name"], "roleName": r["roleName"], "roleType": "CustomRole", "description": r["description"],
+            "assignableScopes": r["assignableScopes"], "permissions": [r["permissions"]]}
+
+
+def c_role_def_list(state, opts, argv, sub):
+    if one(opts, "--custom-role-only", required=False) not in (None, "true"):
+        raise AzError("fake az: --custom-role-only takes true", 2)
+    name = one(opts, "--name")
+    scope = one(opts, "--scope")
+    return [custom_role_obj(sub, r) for r in state.get("custom_roles", []) if r["roleName"] == name
+            and any(scope_parent_ok(a, scope, True) or scope_parent_ok(scope, a, True) for a in r["assignableScopes"])]
+
+
+def c_role_def_create(state, opts, argv, sub):
+    try:
+        d = json.loads(one(opts, "--role-definition"))
+    except ValueError:
+        raise AzError("fake az: --role-definition is not JSON", 2)
+    unknown = set(d) - {"Name", "Description", "Actions", "NotActions", "DataActions", "NotDataActions", "AssignableScopes"}
+    if unknown or not d.get("Name") or not d.get("AssignableScopes"):
+        raise AzError("fake az: role definition with keys {}".format(sorted(d)), 2)
+    if any(r["roleName"] == d["Name"] for r in state.get("custom_roles", [])):
+        raise AzError("(RoleDefinitionWithSameNameExists) A custom role with the same name already exists in this "
+                      "directory.", 1)
+    for scope in d["AssignableScopes"]:
+        m = re.match(r"^/subscriptions/([^/]+)/resourceGroups/([^/]+)$", scope, re.I)
+        if not m or m.group(1) != sub:
+            raise AzError("fake az: assignable scope {} is not a resource group of the subscription".format(scope), 2)
+        need_rg(state, m.group(2))
+    r = {"name": new_id(), "roleName": d["Name"], "description": d.get("Description", ""),
+         "assignableScopes": d["AssignableScopes"],
+         "permissions": {"actions": d.get("Actions", []), "notActions": d.get("NotActions", []),
+                         "dataActions": d.get("DataActions", []), "notDataActions": d.get("NotDataActions", [])}}
+    state.setdefault("custom_roles", []).append(r)
+    return custom_role_obj(sub, r)
+
+
+def pe_obj(pe):
+    return {k: v for k, v in pe.items() if k != "zone_groups"}
+
+
+def get_pe(state, rg, name):
+    need_rg(state, rg)
+    pe = state.get("private_endpoints", {}).get(rg + "/" + name)
+    if pe is None:
+        raise arm_not_found("ResourceNotFound", "The Resource 'Microsoft.Network/privateEndpoints/{}' under resource "
+                            "group '{}' was not found.".format(name, rg))
+    return pe
+
+
+def c_pe_show(state, opts, argv, sub):
+    return pe_obj(get_pe(state, one(opts, "--resource-group"), one(opts, "--name")))
+
+
+def c_pe_create(state, opts, argv, sub):
+    rg = one(opts, "--resource-group")
+    name = one(opts, "--name")
+    need_rg(state, rg)
+    if rg + "/" + name in state.get("private_endpoints", {}):
+        raise AzError("fake az: private-endpoint create for the existing endpoint {}".format(name), 2)
+    subnet_key, subnet = find_ci(state.get("subnets"), one(opts, "--subnet"))
+    if subnet is None:
+        raise arm_not_found("NotFound", "Resource {} not found.".format(one(opts, "--subnet")))
+    _, vnet = find_ci(state.get("vnets"), subnet_key.rsplit("/subnets/", 1)[0])
+    if vnet["location"] != one(opts, "--location"):
+        raise AzError("(InvalidResourceLocation) The private endpoint must be in the location of its VNet.", 1)
+    target = one(opts, "--private-connection-resource-id")
+    m = re.match(r"^/subscriptions/([^/]+)/resourceGroups/([^/]+)/providers/Microsoft\.Storage/storageAccounts/([^/]+)$",
+                 target, re.I)
+    if not m:
+        raise AzError("fake az: unsupported private link resource {}".format(target), 2)
+    get_sa(state, sub, m.group(2), m.group(3))
+    if one(opts, "--group-id") != "blob":
+        raise AzError("fake az: the report endpoint must have --group-id blob", 2)
+    n = len(state.get("private_endpoints", {})) + 10
+    pe = {"id": "{}/providers/Microsoft.Network/privateEndpoints/{}".format(rg_id(sub, rg), name), "name": name,
+          "location": one(opts, "--location"), "subnet": {"id": subnet_key},
+          "ip": "{}.{}".format(subnet.get("prefix", "10.20.0"), n),
+          "privateLinkServiceConnections": [{"name": one(opts, "--connection-name"), "privateLinkServiceId": target,
+                                             "groupIds": ["blob"],
+                                             "privateLinkServiceConnectionState": {"status": "Approved"}}],
+          "zone_groups": []}
+    state.setdefault("private_endpoints", {})[rg + "/" + name] = pe
+    return pe_obj(pe)
+
+
+def c_zone_group_list(state, opts, argv, sub):
+    pe = get_pe(state, one(opts, "--resource-group"), one(opts, "--endpoint-name"))
+    return [{"name": g["name"], "privateDnsZoneConfigs": [{"name": g["zoneName"], "privateDnsZoneId": g["zoneId"]}]}
+            for g in pe["zone_groups"]]
+
+
+def c_zone_group_create(state, opts, argv, sub):
+    pe = get_pe(state, one(opts, "--resource-group"), one(opts, "--endpoint-name"))
+    zid = one(opts, "--private-dns-zone")
+    key, zone = find_ci(state.get("private_dns_zones"), zid)
+    if zone is None:
+        raise arm_not_found("NotFound", "Private DNS zone {} not found.".format(zid))
+    name = one(opts, "--name")
+    if any(g["name"] == name for g in pe["zone_groups"]):
+        raise AzError("fake az: dns-zone-group create for the existing group {}".format(name), 2)
+    pe["zone_groups"].append({"name": name, "zoneName": one(opts, "--zone-name"), "zoneId": key})
+    account = pe["privateLinkServiceConnections"][0]["privateLinkServiceId"].rsplit("/", 1)[1]
+    zone.setdefault("records", {})[account] = pe["ip"]
+    return c_zone_group_list(state, {"--resource-group": opts["--resource-group"],
+                                     "--endpoint-name": opts["--endpoint-name"]}, argv, sub)
+
+
+def zone_id(sub, rg, name):
+    return "{}/providers/Microsoft.Network/privateDnsZones/{}".format(rg_id(sub, rg), name)
+
+
+def get_zone(state, sub, rg, name):
+    need_rg(state, rg)
+    key, zone = find_ci(state.get("private_dns_zones"), zone_id(sub, rg, name))
+    if zone is None:
+        raise arm_not_found("ResourceNotFound", "The Resource 'Microsoft.Network/privateDnsZones/{}' under resource "
+                            "group '{}' was not found.".format(name, rg))
+    return key, zone
+
+
+def c_zone_show(state, opts, argv, sub):
+    key, _ = get_zone(state, sub, one(opts, "--resource-group"), one(opts, "--name"))
+    return {"id": key, "name": one(opts, "--name")}
+
+
+def c_zone_create(state, opts, argv, sub):
+    rg, name = one(opts, "--resource-group"), one(opts, "--name")
+    need_rg(state, rg)
+    zid = zone_id(sub, rg, name)
+    if find_ci(state.get("private_dns_zones"), zid)[1] is not None:
+        raise AzError("fake az: private-dns zone create for the existing zone {}".format(name), 2)
+    state.setdefault("private_dns_zones", {})[zid] = {"links": [], "records": {}}
+    return {"id": zid, "name": name}
+
+
+def c_link_list(state, opts, argv, sub):
+    _, zone = get_zone(state, sub, one(opts, "--resource-group"), one(opts, "--zone-name"))
+    return [{"name": "link-{}".format(i), "virtualNetwork": {"id": v}, "registrationEnabled": False}
+            for i, v in enumerate(zone["links"])]
+
+
+def c_link_create(state, opts, argv, sub):
+    zname = one(opts, "--zone-name")
+    key, zone = get_zone(state, sub, one(opts, "--resource-group"), zname)
+    vnet = one(opts, "--virtual-network")
+    if find_ci(state.get("vnets"), vnet)[1] is None:
+        raise arm_not_found("NotFound", "Virtual network {} not found.".format(vnet))
+    if tri(opts, "--registration-enabled") is not False:
+        raise AzError("fake az: the link must have --registration-enabled false", 2)
+    for other_key, other in state.get("private_dns_zones", {}).items():
+        if other_key.rsplit("/", 1)[1].lower() == zname.lower() and vnet.lower() in [v.lower() for v in other["links"]]:
+            raise AzError("(BadRequest) A virtual network cannot be linked to multiple zones with overlapping "
+                          "namespaces. You tried to link virtual network with '{}' and '{}' zones.".format(zname, zname), 1)
+    zone["links"].append(vnet)
+    return {"name": one(opts, "--name"), "virtualNetwork": {"id": vnet}}
+
+
+def lock_target(state, sub, opts):
+    if one(opts, "--resource-type") != "Microsoft.Storage/storageAccounts":
+        raise AzError("fake az: unsupported lock resource type", 2)
+    return get_sa(state, sub, one(opts, "--resource-group"), one(opts, "--resource"))
+
+
+def c_lock_list(state, opts, argv, sub):
+    return [{"name": lk["name"], "level": lk["level"], "notes": lk.get("notes")} for lk in lock_target(state, sub, opts)["locks"]]
+
+
+def c_lock_create(state, opts, argv, sub):
+    a = lock_target(state, sub, opts)
+    if one(opts, "--lock-type") not in ("CanNotDelete", "ReadOnly"):
+        raise AzError("argument --lock-type: invalid choice", 2)
+    a["locks"].append({"name": one(opts, "--name"), "level": one(opts, "--lock-type"),
+                       "notes": one(opts, "--notes", required=False)})
+    return a["locks"][-1]
+
+
 COMMANDS = {
     ("account", "show"): (c_account_show, set()),
     ("ad", "signed-in-user", "show"): (c_signed_in_user, set()),
@@ -1084,6 +1437,40 @@ COMMANDS = {
                                                 "--num-results"}),
     ("storage", "blob", "download"): (c_blob_download, {"--auth-mode", "--account-name", "--container-name", "--name",
                                                         "--file"}),
+    ("storage", "account", "show"): (c_sa_show, {"--name", "--resource-group"}),
+    ("storage", "account", "check-name"): (c_sa_check_name, {"--name"}),
+    ("storage", "account", "create"): (c_sa_create, {"--name", "--resource-group", "--location", "--kind", "--sku",
+                                                     "--public-network-access", "--allow-shared-key-access",
+                                                     "--allow-blob-public-access", "--min-tls-version", "--https-only",
+                                                     "--default-action", "--bypass"}),
+    ("storage", "account", "blob-service-properties", "show"): (c_blob_props_show, {"--account-name", "--resource-group"}),
+    ("storage", "account", "blob-service-properties", "update"): (
+        c_blob_props_update, {"--account-name", "--resource-group", "--enable-versioning", "--enable-delete-retention",
+                              "--delete-retention-days", "--enable-container-delete-retention",
+                              "--container-delete-retention-days"}),
+    ("storage", "container-rm", "show"): (c_container_rm_show, {"--storage-account", "--resource-group", "--name"}),
+    ("storage", "container-rm", "create"): (c_container_rm_create, {"--storage-account", "--resource-group", "--name",
+                                                                    "--public-access"}),
+    ("storage", "account", "management-policy", "show"): (c_policy_show, {"--account-name", "--resource-group"}),
+    ("storage", "account", "management-policy", "create"): (c_policy_create, {"--account-name", "--resource-group",
+                                                                              "--policy"}),
+    ("role", "definition", "list"): (c_role_def_list, {"--name", "--custom-role-only", "--scope"}),
+    ("role", "definition", "create"): (c_role_def_create, {"--role-definition"}),
+    ("network", "private-endpoint", "show"): (c_pe_show, {"--name", "--resource-group"}),
+    ("network", "private-endpoint", "create"): (c_pe_create, {"--name", "--resource-group", "--location", "--subnet",
+                                                              "--private-connection-resource-id", "--group-id",
+                                                              "--connection-name"}),
+    ("network", "private-endpoint", "dns-zone-group", "list"): (c_zone_group_list, {"--endpoint-name", "--resource-group"}),
+    ("network", "private-endpoint", "dns-zone-group", "create"): (
+        c_zone_group_create, {"--endpoint-name", "--resource-group", "--name", "--private-dns-zone", "--zone-name"}),
+    ("network", "private-dns", "zone", "show"): (c_zone_show, {"--name", "--resource-group"}),
+    ("network", "private-dns", "zone", "create"): (c_zone_create, {"--name", "--resource-group"}),
+    ("network", "private-dns", "link", "vnet", "list"): (c_link_list, {"--zone-name", "--resource-group"}),
+    ("network", "private-dns", "link", "vnet", "create"): (c_link_create, {"--name", "--zone-name", "--resource-group",
+                                                                           "--virtual-network", "--registration-enabled"}),
+    ("lock", "list"): (c_lock_list, {"--resource-group", "--resource", "--resource-type"}),
+    ("lock", "create"): (c_lock_create, {"--name", "--lock-type", "--resource-group", "--resource", "--resource-type",
+                                         "--notes"}),
 }
 
 
@@ -1114,11 +1501,11 @@ def render(obj, opts):
 
 
 def fail_injected(state, argv):
-    """FAKE_AZ_FAIL='<substring>:<n>[:forbidden|graph-lag]'; returns the error to raise, or None."""
+    """FAKE_AZ_FAIL='<substring>:<n>[:forbidden|graph-lag|role-lag]'; returns the error to raise, or None."""
     spec = os.environ.get("FAKE_AZ_FAIL")
     if not spec:
         return None
-    m = re.fullmatch(r"(.+):(\d+)(?::(forbidden|graph-lag))?", spec)
+    m = re.fullmatch(r"(.+):(\d+)(?::(forbidden|graph-lag|role-lag))?", spec)
     if not m:
         raise AzError("fake az: bad FAKE_AZ_FAIL {!r}".format(spec), 2)
     substr, n, kind = m.group(1), int(m.group(2)), m.group(3) or "forbidden"
@@ -1128,6 +1515,8 @@ def fail_injected(state, argv):
     if counts.get(substr, 0) >= n:
         return None
     counts[substr] = counts.get(substr, 0) + 1
+    if kind == "role-lag":
+        return AzError("(RoleDefinitionDoesNotExist) The specified role definition with ID 'x' does not exist.", 1)
     if kind == "graph-lag":
         # An object created moments ago that this Graph replica does not know yet (az ad: GraphError text).
         return AzError("Resource 'x' does not exist or one of its queried reference-property objects are not "

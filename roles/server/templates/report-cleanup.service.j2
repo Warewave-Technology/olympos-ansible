@@ -1,0 +1,16 @@
+# Managed by olympos-ansible (olympos_report_archive_cleanup); removed when the cleanup is turned off.
+[Unit]
+Description=Delete archived Olympos reports older than {{ olympos_report_archive_days }} days
+
+[Service]
+Type=oneshot
+User=olympos
+Group=olympos
+ExecStart={{ olympos_report_cleanup_script }} {{ olympos_nfs_root }}/{{ olympos_report_archive_dir }} {{ olympos_report_archive_days }}
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths={{ olympos_nfs_root }}/{{ olympos_report_archive_dir }}
+ProtectHome=true
+PrivateTmp=true
+PrivateNetwork=true
+PrivateDevices=true

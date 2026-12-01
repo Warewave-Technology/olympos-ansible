@@ -37,6 +37,35 @@
               else ['azure_sp_name', 'olympos_sp_cert_path'])
            + ([] if azure_app_client_id | length > 0 else ['azure_app_name']) }}
 
+    - name: Stop when the report archive settings are invalid
+      ansible.builtin.assert:
+        that:
+          - olympos_report_archive in ['local', 'blob']
+          - olympos_report_archive_days | int >= olympos_report_min_days | int
+        fail_msg: >-
+          olympos_report_archive is local or blob (got {{ olympos_report_archive }}), and olympos_report_archive_days
+          ({{ olympos_report_archive_days }}) must be at least reports.archiveRetentionYears in days ({{ olympos_report_min_days }}).
+        quiet: true
+
+    - name: Stop when the report storage settings are invalid
+      ansible.builtin.assert:
+        that:
+          - azure_report_storage_account is match('^[a-z0-9]{3,24}$')
+          - azure_report_container is match('^[a-z0-9]([a-z0-9]|-(?!-)){1,61}[a-z0-9]$')
+          - azure_report_subnet_id is match('(?i)^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft[.]Network/virtualNetworks/[^/]+/subnets/[^/]+$')
+          - >-
+            azure_report_dns_zone_id | length == 0
+            or azure_report_dns_zone_id is match('(?i)^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft[.]Network/privateDnsZones/'
+                                                 ~ olympos_report_dns_zone_name ~ '$')
+        fail_msg: >-
+          olympos_report_archive: blob needs azure_report_storage_account (3-24 lowercase letters and digits, got
+          '{{ azure_report_storage_account }}'), azure_report_container (a container name, got '{{ azure_report_container }}'),
+          azure_report_subnet_id (the full resource ID of the subnet for the account's private endpoint, in the VM's VNet;
+          default azure_vm_subnet_id, got '{{ azure_report_subnet_id }}') and, if set, azure_report_dns_zone_id (the
+          resource ID of a private DNS zone named {{ olympos_report_dns_zone_name }}, got '{{ azure_report_dns_zone_id }}').
+        quiet: true
+      when: olympos_report_archive == 'blob'
+
     - name: Stop when olympos_public_url is not an https URL
       ansible.builtin.assert:
         that: olympos_public_url is match('https://[^/]+')
@@ -216,6 +245,10 @@
         quiet: true
       when: not olympos_azure_vm | bool
 
+    - name: Report storage account checks (olympos_report_archive blob)
+      ansible.builtin.import_tasks: report_storage_checks.yml
+      when: olympos_report_archive == 'blob'
+
     - name: Key Vault
       ansible.builtin.import_tasks: vault.yml
 
@@ -230,3 +263,7 @@
 
     - name: Role assignments, Graph app role and admin consent
       ansible.builtin.import_tasks: graph.yml
+
+    - name: Report storage account (olympos_report_archive blob)
+      ansible.builtin.import_tasks: report_storage.yml
+      when: olympos_report_archive == 'blob'

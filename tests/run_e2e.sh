@@ -12,7 +12,8 @@
 #
 # Per distro (olympos_azure_vm: false, a generated service principal PEM and UI certificate):
 #   1  OLD  stops at check-config: "key vault: read the HMAC secret" (the fake vault does not resolve);
-#           package, config (auth.mode: entra), TLS files, drop-in are in place, the service never started
+#           package, config (auth.mode: entra), TLS files, drop-in, the local report archive are in place,
+#           the service never started
 #   2  OLD  -e olympos_skip_check_config=true: the service starts and logs "load hmac key"; on Rocky,
 #           firewalld (running in that container) has 443/tcp and 8443/tcp open
 #   3  NEW  upgrade: a pre-upgrade dump of the OLD database, the new version installed; from v0.5 on,
@@ -20,6 +21,9 @@
 #           the olympos user runs the packaged Typst and check-config has no reports.typstBin warning
 #   4  OLD  downgrade: refused ("downgrades are not supported"), nothing changed
 #   5  NEW  idempotency: PLAY RECAP shows changed=0
+#   6  NEW  olympos_report_archive_cleanup=true: the timer is installed, and its service deletes the reports older
+#           than 2557 days below /var/lib/olympos/nfs/reports and nothing else
+#   7  NEW  without it again: the timer, its service and the script are removed, the archive stays
 # The containers (olympos-ans-e2e-*), their images and the temporary files are removed on exit, also on
 # failure. OLYMPOS_E2E_KEEP=1 keeps them (and the logs) for debugging.
 set -euo pipefail
@@ -201,6 +205,8 @@ PY
   check "config.yaml sets auth.mode entra" vm grep -q 'mode: entra' /etc/olympos/config.yaml
   check "config.yaml names the report signing key" vm grep -q 'reportSigningKeyName: olympos-report-signing' /etc/olympos/config.yaml
   check "config.yaml sets reports.typstBin" vm grep -q 'typstBin: /usr/lib/olympos/bin/typst' /etc/olympos/config.yaml
+  check "the report archive /var/lib/olympos/nfs/reports is 750 olympos:olympos" file_is /var/lib/olympos/nfs/reports 750 olympos:olympos
+  check "no report cleanup timer (olympos_report_archive_cleanup is off)" vm test ! -e /etc/systemd/system/olympos-report-cleanup.timer
   check "the service has not been started yet" test "$(unit_state)" = inactive
   check "the fake az created the vault, its three keys and two secrets" python3 -I - "$work/$distro-az-state.json" <<'PY'
 import json, sys
@@ -317,6 +323,48 @@ PY
   check "PLAY RECAP: changed=0 (every host, localhost included; got $(changed_total))" test "$(changed_total)" = 0
   check "PLAY RECAP: failed=0 unreachable=0" test "$(failed_total)" = 0
   check "package version still $new_pkg" test "$(pkg_version)" = "$new_pkg"
+  require
+
+  # 6. the opt-in cleanup of the local report archive
+  say "[$distro 6] $new with olympos_report_archive_cleanup: the timer deletes reports older than 2557 days"
+  playbook 6-cleanup -e "olympos_version=$new" -e olympos_skip_check_config=true -e olympos_report_archive_cleanup=true
+  [ "$rc" -eq 0 ] && pass "the run succeeded" || { fail "the run failed (rc=$rc)"; tail_log; }
+  require
+  check "the cleanup timer is enabled" test "$(vm systemctl is-enabled olympos-report-cleanup.timer 2>&1)" = enabled
+  check "the cleanup timer is active" test "$(vm systemctl is-active olympos-report-cleanup.timer 2>&1)" = active
+  check "the cleanup runs on the archive with 2557 days" \
+    vm grep -qx 'ExecStart=/usr/local/sbin/olympos-report-cleanup /var/lib/olympos/nfs/reports 2557' \
+    /etc/systemd/system/olympos-report-cleanup.service
+  # What an NFS destination "reports" with the sub-path "olympos" and the prefix "olympos/" holds: an old report,
+  # a new one, and an old backup file (another tier), which must stay.
+  vm runuser -u olympos -- sh -c '
+    set -e
+    d=/var/lib/olympos/nfs/reports/olympos/olympos
+    old=$d/reports/def-1/2018-01-01_2018-01-31; new=$d/reports/def-1/2026-11-01_2026-11-30; bak=$d/backups/run-1
+    mkdir -p "$old" "$new" "$bak"
+    for f in report.json report.pdf manifest.json manifest.json.sig; do
+      echo x > "$old/$f"; echo "{\"olympos-tier\":\"report\"}" > "$old/$f.tags.json"
+      echo x > "$new/$f"; echo "{\"olympos-tier\":\"report\"}" > "$new/$f.tags.json"
+    done
+    echo x > "$bak/dump"; echo "{\"olympos-tier\":\"monthly\"}" > "$bak/dump.tags.json"
+    touch -d 2018-02-01 "$old"/* "$bak"/*'
+  vm systemctl start olympos-report-cleanup.service
+  base=/var/lib/olympos/nfs/reports/olympos/olympos
+  check "the old report is gone, its period directory too" vm test ! -e "$base/reports/def-1/2018-01-01_2018-01-31"
+  check "the new report is kept (8 files)" test "$(vm sh -c "ls $base/reports/def-1/2026-11-01_2026-11-30 | wc -l")" = 8
+  check "the old backup file of another tier is kept" vm test -f "$base/backups/run-1/dump"
+  say "  log:  $(vm journalctl -u olympos-report-cleanup --no-pager -o cat | grep 'olympos-report-cleanup:' | tail -1)"
+  check "the cleanup logged 4 deleted report files" \
+    bash -c 'grep -q "deleted 4 report files" <<<"$1"' _ "$(vm journalctl -u olympos-report-cleanup --no-pager -o cat)"
+  require
+
+  # 7. the cleanup turned off again
+  say "[$distro 7] $new without olympos_report_archive_cleanup: the timer is removed, the archive stays"
+  playbook 7-cleanup-off -e "olympos_version=$new" -e olympos_skip_check_config=true
+  [ "$rc" -eq 0 ] && pass "the run succeeded" || { fail "the run failed (rc=$rc)"; tail_log; }
+  check "the cleanup timer, service and script are gone" vm sh -c '! ls /etc/systemd/system/olympos-report-cleanup.* /usr/local/sbin/olympos-report-cleanup 2>/dev/null'
+  check "systemd no longer knows the timer" bash -c '! grep -q olympos-report-cleanup <<<"$1"' _ "$(vm systemctl list-timers --all --no-pager 2>&1)"
+  check "the new report is still there" vm test -f "$base/reports/def-1/2026-11-01_2026-11-30/report.json"
   require
 }
 

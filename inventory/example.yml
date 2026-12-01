@@ -66,6 +66,16 @@ all:
           #                                 # since Olympos v0.5 defaults to local accounts, which this installer does not set up)
           # olympos_skip_check_config: false  # skip `olympos-server check-config -db` after install
 
+          # --- Report archive (Olympos v0.6, README › Where reports are archived) ---
+          # olympos_report_archive: local   # local: /var/lib/olympos/nfs/<dir> on the VM; blob: a storage account set up in Azure
+          # olympos_report_archive_dir: reports  # local: the directory (the NFS mount to pick in Settings › Destinations)
+          # olympos_report_archive_cleanup: false  # local: a daily timer deletes reports older than olympos_report_archive_days
+          # olympos_report_archive_days: 2557  # how long a report is kept (local cleanup, blob lifecycle); at least 7 years
+          # azure_report_storage_account: stolymposreports  # blob: the account (created, or adopted when hardened)
+          # azure_report_container: olympos-reports  # blob: its container
+          # azure_report_subnet_id: ""      # blob: subnet of its private endpoint, in the VM's VNet (default azure_vm_subnet_id)
+          # azure_report_dns_zone_id: ""    # blob: an existing privatelink.blob.core.windows.net zone (default: one in azure_resource_group)
+
           # --- Recover (recover.yml only, README › Recover a lost server) ---
           # olympos_database: local         # local: PostgreSQL on the VM (default); external: e.g. Azure Database for PostgreSQL
           # olympos_database_dsn_ref: kv://kv-olympos/olympos-db-dsn  # external only: existing Key Vault secret with the DSN

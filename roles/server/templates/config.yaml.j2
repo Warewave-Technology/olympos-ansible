@@ -40,7 +40,7 @@
         else {'dsnRef': olympos_database_dsn_ref}),
       'backup': {
         'pgDumpDir': '/usr/lib/olympos/pg:/usr/lib/postgresql:/usr/pgsql-{major}/bin',
-        'nfsRoot': olympos_state_dir ~ '/nfs',
+        'nfsRoot': olympos_nfs_root,
       },
       'audit': {
         'kubescapeBin': '/usr/lib/olympos/bin/kubescape',

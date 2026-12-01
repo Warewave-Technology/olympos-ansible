@@ -34,6 +34,20 @@
       external; external needs olympos_database_dsn_ref (kv://<vault>/<secret>).
     quiet: true
 
+- name: Stop when the report archive settings are invalid
+  ansible.builtin.assert:
+    that:
+      - olympos_report_archive in ['local', 'blob']
+      - olympos_report_archive_dir is match('^[A-Za-z0-9][A-Za-z0-9._-]*$')
+      - olympos_report_archive_days | int >= olympos_report_min_days | int
+      - olympos_report_archive == 'local' or azure_report_storage_account | length > 0
+    fail_msg: >-
+      olympos_report_archive is local or blob (got {{ olympos_report_archive }}). olympos_report_archive_dir is one
+      directory name, letters, digits, dot, dash and underscore, not starting with a dot (got
+      {{ olympos_report_archive_dir }}). olympos_report_archive_days ({{ olympos_report_archive_days }}) must be at least
+      reports.archiveRetentionYears in days ({{ olympos_report_min_days }}). blob needs azure_report_storage_account.
+    quiet: true
+
 # The files on the control node. Paths from the inventory may start with ~.
 - name: Look for the TLS, service principal and CA files on the control node
   ansible.builtin.stat:
@@ -116,6 +130,9 @@
 
 - name: Host firewall (firewalld)
   ansible.builtin.import_tasks: firewall.yml
+
+- name: Archive of the scheduled reports
+  ansible.builtin.import_tasks: report_archive.yml
 
 - name: Check the configuration, start the service and wait for it
   ansible.builtin.import_tasks: service.yml

@@ -1,0 +1,572 @@
+{
+ "_comment": [
+  "Cases for tests/run_azure_cases.sh --cases tests/report_storage_cases.json: the azure role with",
+  "olympos_report_archive: blob (tasks/report_storage_checks.yml and report_storage.yml) against the fake az, as in",
+  "tests/azure_cases.json. kept_rules: lifecycle rules of the account that must survive."
+ ],
+ "playbook": "tests/azure_only.yml",
+ "base_vars": {
+  "azure_subscription_id": "11111111-1111-4111-8111-111111111111",
+  "azure_tenant_id": "22222222-2222-4222-8222-222222222222",
+  "azure_resource_group": "rg-olympos",
+  "azure_location": "westeurope",
+  "azure_key_vault_name": "kv-olympos-test",
+  "azure_identity_name": "id-olympos",
+  "azure_vm_name": "vm-olympos",
+  "azure_vm_resource_group": "rg-vms",
+  "azure_app_name": "olympos",
+  "azure_sp_name": "olympos-server",
+  "olympos_public_url": "https://olympos.example.com",
+  "olympos_admin_object_ids": [
+   "aaaaaaaa-0000-4000-8000-000000000001",
+   "aaaaaaaa-0000-4000-8000-000000000002"
+  ],
+  "olympos_azure_vm": true,
+  "olympos_db_has_data": false,
+  "olympos_azure_retry_delay": 0,
+  "olympos_report_archive": "blob",
+  "azure_report_storage_account": "stolymposreports",
+  "azure_report_subnet_id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos"
+ },
+ "base_state": {
+  "tenant_id": "22222222-2222-4222-8222-222222222222",
+  "default_subscription": "11111111-1111-4111-8111-111111111111",
+  "subscriptions": {
+   "11111111-1111-4111-8111-111111111111": {
+    "name": "olympos-test",
+    "tenantId": "22222222-2222-4222-8222-222222222222"
+   }
+  },
+  "signed_in_user": {
+   "id": "99999999-0000-4000-8000-000000000009",
+   "userPrincipalName": "owner@example.com"
+  },
+  "users": [
+   "99999999-0000-4000-8000-000000000009",
+   "aaaaaaaa-0000-4000-8000-000000000001",
+   "aaaaaaaa-0000-4000-8000-000000000002"
+  ],
+  "resource_groups": {
+   "rg-vms": {
+    "location": "westeurope"
+   }
+  },
+  "vms": {
+   "rg-vms/vm-olympos": {
+    "userAssignedIdentities": []
+   }
+  },
+  "vaults": {},
+  "deleted_vaults": {},
+  "role_assignments": [],
+  "identities": {},
+  "apps": [],
+  "sps": [
+   {
+    "id": "6a000000-0000-4000-8000-000000000006",
+    "appId": "00000003-0000-0000-c000-000000000000",
+    "displayName": "Microsoft Graph",
+    "servicePrincipalType": "Application",
+    "appRoleAssignmentRequired": false,
+    "appRoles": [
+     {
+      "id": "f0000000-0000-4000-8000-0000000000a1",
+      "value": "User.Read.All",
+      "allowedMemberTypes": [
+       "Application"
+      ]
+     },
+     {
+      "id": "f0000000-0000-4000-8000-0000000000a2",
+      "value": "User.ReadBasic.All",
+      "allowedMemberTypes": [
+       "Application"
+      ]
+     }
+    ],
+    "oauth2PermissionScopes": [
+     {
+      "id": "e0000000-0000-4000-8000-0000000000b1",
+      "value": "openid",
+      "type": "User"
+     },
+     {
+      "id": "e0000000-0000-4000-8000-0000000000b2",
+      "value": "profile",
+      "type": "User"
+     },
+     {
+      "id": "e0000000-0000-4000-8000-0000000000b3",
+      "value": "email",
+      "type": "User"
+     },
+     {
+      "id": "e0000000-0000-4000-8000-0000000000b4",
+      "value": "User.Read",
+      "type": "User"
+     }
+    ]
+   }
+  ],
+  "app_role_assignments": [],
+  "grants": [],
+  "deny": [],
+  "vnets": {
+   "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub": {
+    "location": "westeurope"
+   }
+  },
+  "subnets": {
+   "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos": {
+    "prefix": "10.20.0"
+   }
+  }
+ },
+ "cases": [
+  {
+   "name": "blob-fresh",
+   "expect": {
+    "ok": true,
+    "checks": [
+     "fresh_world",
+     "azure_vm_identity",
+     "report_storage"
+    ],
+    "output": [
+     "Create the report storage account",
+     "Create the private endpoint"
+    ]
+   },
+   "then": [
+    {
+     "expect": {
+      "ok": true,
+      "no_writes": true,
+      "output": [
+       "changed=0"
+      ],
+      "checks": [
+       "fresh_world",
+       "azure_vm_identity",
+       "report_storage"
+      ]
+     }
+    },
+    {
+     "check_mode": true,
+     "expect": {
+      "ok": true,
+      "no_writes": true,
+      "output": [
+       "changed=0"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "blob-check-mode-fresh",
+   "check_mode": true,
+   "expect": {
+    "ok": true,
+    "no_writes": true,
+    "output": [
+     "Create the report storage account",
+     "Create the report container",
+     "Create the private endpoint"
+    ]
+   }
+  },
+  {
+   "name": "blob-existing-account-adopted",
+   "kept_rules": [
+    "keep-me"
+   ],
+   "state": {
+    "resource_groups": {
+     "rg-vms": {
+      "location": "westeurope"
+     },
+     "rg-olympos": {
+      "location": "westeurope"
+     }
+    },
+    "storage_accounts": {
+     "stolymposreports": {
+      "resourceGroup": "rg-olympos",
+      "location": "westeurope",
+      "props": {
+       "kind": "StorageV2",
+       "sku": "Standard_ZRS",
+       "isHnsEnabled": false,
+       "publicNetworkAccess": "Disabled",
+       "allowSharedKeyAccess": false,
+       "allowBlobPublicAccess": false,
+       "minimumTlsVersion": "TLS1_2",
+       "enableHttpsTrafficOnly": true,
+       "defaultAction": "Deny",
+       "bypass": "None"
+      },
+      "containers": {},
+      "container_props": {},
+      "blob_service": {
+       "isVersioningEnabled": true,
+       "deleteRetention": 60,
+       "containerDeleteRetention": 7
+      },
+      "locks": [],
+      "policy": {
+       "rules": [
+        {
+         "name": "keep-me",
+         "enabled": true,
+         "type": "Lifecycle",
+         "definition": {
+          "filters": {
+           "blobTypes": [
+            "blockBlob"
+           ]
+          },
+          "actions": {
+           "baseBlob": {
+            "delete": {
+             "daysAfterCreationGreaterThan": 90
+            }
+           }
+          }
+         }
+        }
+       ]
+      }
+     }
+    }
+   },
+   "expect": {
+    "ok": true,
+    "checks": [
+     "fresh_world",
+     "azure_vm_identity",
+     "report_storage"
+    ],
+    "log": [
+     "--container-delete-retention-days 30"
+    ],
+    "log_not": [
+     " --delete-retention-days",
+     "--enable-versioning",
+     "storage account create"
+    ]
+   },
+   "then": [
+    {
+     "expect": {
+      "ok": true,
+      "no_writes": true,
+      "output": [
+       "changed=0"
+      ],
+      "checks": [
+       "fresh_world",
+       "azure_vm_identity",
+       "report_storage"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "blob-account-not-hardened",
+   "state": {
+    "resource_groups": {
+     "rg-vms": {
+      "location": "westeurope"
+     },
+     "rg-olympos": {
+      "location": "westeurope"
+     }
+    },
+    "storage_accounts": {
+     "stolymposreports": {
+      "resourceGroup": "rg-olympos",
+      "location": "westeurope",
+      "props": {
+       "kind": "StorageV2",
+       "sku": "Standard_ZRS",
+       "isHnsEnabled": false,
+       "publicNetworkAccess": "Enabled",
+       "allowSharedKeyAccess": null,
+       "allowBlobPublicAccess": false,
+       "minimumTlsVersion": "TLS1_2",
+       "enableHttpsTrafficOnly": true,
+       "defaultAction": "Deny",
+       "bypass": "None"
+      },
+      "containers": {},
+      "container_props": {},
+      "blob_service": {},
+      "locks": []
+     }
+    }
+   },
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "public network access is not disabled",
+     "shared key access is allowed",
+     "never changes an existing account"
+    ]
+   }
+  },
+  {
+   "name": "blob-name-taken",
+   "state": {
+    "taken_storage_names": [
+     "stolymposreports"
+    ]
+   },
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "is already taken",
+     "Choose another azure_report_storage_account"
+    ]
+   }
+  },
+  {
+   "name": "blob-subnet-missing",
+   "vars": {
+    "azure_report_subnet_id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-missing"
+   },
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "Could not read the subnet azure_report_subnet_id"
+    ]
+   }
+  },
+  {
+   "name": "blob-bad-account-name",
+   "vars": {
+    "azure_report_storage_account": "St-Olympos"
+   },
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "3-24 lowercase letters and digits"
+    ]
+   }
+  },
+  {
+   "name": "blob-hub-dns-zone",
+   "vars": {
+    "azure_report_dns_zone_id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-hub/providers/Microsoft.Network/privateDnsZones/privatelink.blob.core.windows.net"
+   },
+   "state": {
+    "private_dns_zones": {
+     "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-hub/providers/Microsoft.Network/privateDnsZones/privatelink.blob.core.windows.net": {
+      "links": [
+       "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub"
+      ],
+      "records": {}
+     }
+    }
+   },
+   "expect": {
+    "ok": true,
+    "checks": [
+     "fresh_world",
+     "azure_vm_identity",
+     "report_storage"
+    ],
+    "log_not": [
+     "private-dns zone create",
+     "link vnet create"
+    ],
+    "log": [
+     "--private-dns-zone /subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-hub/providers/Microsoft.Network/privateDnsZones/privatelink.blob.core.windows.net"
+    ]
+   }
+  },
+  {
+   "name": "blob-zone-overlap",
+   "state": {
+    "private_dns_zones": {
+     "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-hub/providers/Microsoft.Network/privateDnsZones/privatelink.blob.core.windows.net": {
+      "links": [
+       "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub"
+      ],
+      "records": {}
+     }
+    }
+   },
+   "expect": {
+    "ok": false,
+    "output": [
+     "overlapping",
+     "set azure_report_dns_zone_id"
+    ]
+   }
+  },
+  {
+   "name": "blob-role-lag",
+   "env": {
+    "FAKE_AZ_FAIL": "containers/olympos-reports --subscription:2:role-lag"
+   },
+   "expect": {
+    "ok": true,
+    "checks": [
+     "fresh_world",
+     "azure_vm_identity",
+     "report_storage"
+    ],
+    "output": [
+     "FAILED - RETRYING"
+    ],
+    "log_count": {
+     "containers/olympos-reports --subscription": 3
+    }
+   }
+  },
+  {
+   "name": "blob-days-too-short",
+   "vars": {
+    "olympos_report_archive_days": 100
+   },
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "must be at least reports.archiveRetentionYears in days (2557)"
+    ]
+   }
+  },
+  {
+   "name": "blob-retention-years-longer",
+   "vars": {
+    "olympos_extra_config": {
+     "reports": {
+      "archiveRetentionYears": 10
+     }
+    }
+   },
+   "expect": {
+    "ok": false,
+    "no_writes": true,
+    "output": [
+     "(3653)"
+    ]
+   }
+  },
+  {
+   "name": "blob-existing-endpoint-elsewhere",
+   "state": {
+    "resource_groups": {
+     "rg-vms": {
+      "location": "westeurope"
+     },
+     "rg-olympos": {
+      "location": "westeurope"
+     }
+    },
+    "storage_accounts": {
+     "stolymposreports": {
+      "resourceGroup": "rg-olympos",
+      "location": "westeurope",
+      "props": {
+       "kind": "StorageV2",
+       "sku": "Standard_ZRS",
+       "isHnsEnabled": false,
+       "publicNetworkAccess": "Disabled",
+       "allowSharedKeyAccess": false,
+       "allowBlobPublicAccess": false,
+       "minimumTlsVersion": "TLS1_2",
+       "enableHttpsTrafficOnly": true,
+       "defaultAction": "Deny",
+       "bypass": "None"
+      },
+      "containers": {},
+      "container_props": {},
+      "blob_service": {},
+      "locks": []
+     },
+     "stother": {
+      "resourceGroup": "rg-olympos",
+      "location": "westeurope",
+      "props": {
+       "kind": "StorageV2",
+       "sku": "Standard_ZRS",
+       "isHnsEnabled": false,
+       "publicNetworkAccess": "Disabled",
+       "allowSharedKeyAccess": false,
+       "allowBlobPublicAccess": false,
+       "minimumTlsVersion": "TLS1_2",
+       "enableHttpsTrafficOnly": true,
+       "defaultAction": "Deny",
+       "bypass": "None"
+      },
+      "containers": {},
+      "container_props": {},
+      "blob_service": {},
+      "locks": []
+     }
+    },
+    "private_endpoints": {
+     "rg-olympos/stolymposreports-blob-pe": {
+      "id": "x",
+      "name": "stolymposreports-blob-pe",
+      "location": "westeurope",
+      "subnet": {
+       "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos"
+      },
+      "ip": "10.20.0.9",
+      "privateLinkServiceConnections": [
+       {
+        "name": "blob",
+        "privateLinkServiceId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-olympos/providers/Microsoft.Storage/storageAccounts/stother",
+        "groupIds": [
+         "blob"
+        ],
+        "privateLinkServiceConnectionState": {
+         "status": "Approved"
+        }
+       }
+      ],
+      "zone_groups": []
+     }
+    }
+   },
+   "expect": {
+    "ok": false,
+    "output": [
+     "is not an approved blob endpoint"
+    ],
+    "log_not": [
+     "private-endpoint create"
+    ]
+   }
+  },
+  {
+   "name": "local-mode",
+   "vars": {
+    "olympos_report_archive": "local"
+   },
+   "expect": {
+    "ok": true,
+    "checks": [
+     "fresh_world"
+    ],
+    "log_not": [
+     "storage account",
+     "private-endpoint",
+     "private-dns",
+     "role definition",
+     "lock "
+    ]
+   }
+  }
+ ]
+}

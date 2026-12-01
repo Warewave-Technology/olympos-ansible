@@ -214,5 +214,40 @@ class AzErrorTest(unittest.TestCase):
         self.assertEqual(self.f(""), "no error text")
         self.assertEqual(self.f(None), "no error text")
 
+class ReportPolicyTest(unittest.TestCase):
+    def setUp(self):
+        self.f = _load().olympos_report_policy
+
+    def test_no_policy_gets_both_rules(self):
+        got = self.f({}, "olympos-reports", 2557)
+        self.assertTrue(got["differs"])
+        names = [r["name"] for r in got["policy"]["rules"]]
+        self.assertEqual(names, ["olympos-report", "olympos-previous-versions"])
+        report = got["policy"]["rules"][0]["definition"]
+        self.assertEqual(report["filters"]["blobIndexMatch"], [{"name": "olympos-tier", "op": "==", "value": "report"}])
+        self.assertEqual(report["actions"]["baseBlob"]["delete"]["daysAfterCreationGreaterThan"], 2557)
+        prev = got["policy"]["rules"][1]["definition"]
+        self.assertEqual(prev["filters"]["prefixMatch"], ["olympos-reports/"])
+
+    def test_same_rules_with_arm_floats_and_extra_keys_are_unchanged(self):
+        first = self.f(None, "c", 2557)["policy"]
+        arm = {"policy": {"rules": [dict(r, extra=None) for r in first["rules"]]}, "lastModifiedTime": "x"}
+        arm["policy"]["rules"][0]["definition"]["actions"]["baseBlob"]["delete"]["daysAfterCreationGreaterThan"] = 2557.0
+        self.assertFalse(self.f(arm, "c", 2557)["differs"])
+
+    def test_other_days_change_the_rule(self):
+        first = {"policy": self.f(None, "c", 2557)["policy"]}
+        got = self.f(first, "c", 3000)
+        self.assertTrue(got["differs"])
+        self.assertEqual(len(got["policy"]["rules"]), 2)
+
+    def test_foreign_rules_are_kept(self):
+        foreign = {"name": "keep-me", "enabled": True, "type": "Lifecycle", "definition": {}}
+        got = self.f({"policy": {"rules": [foreign]}}, "c", 2557)
+        self.assertTrue(got["differs"])
+        self.assertEqual(got["policy"]["rules"][0], foreign)
+        self.assertEqual(len(got["policy"]["rules"]), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,354 @@
+---
+# olympos_report_archive: blob. The storage account for archived scheduled reports (Olympos v0.6), with the
+# settings of deploy/bicep/backup-storage.bicep, the parts of it reports need, each created only when missing:
+#   the account (ZRS, public network access off, no shared key, no anonymous access, TLS 1.2, HTTPS only),
+#   versioning and 30 days soft delete of blobs and containers, the container (no immutability policy),
+#   the lifecycle rules olympos-report (olympos-tier=report, olympos_report_archive_days) and
+#   olympos-previous-versions (1 day), the module's writer role (read, write and tag, no delete) on the container
+#   for the server identity, a private endpoint in azure_report_subnet_id with the private DNS zone
+#   privatelink.blob.core.windows.net (in azure_resource_group and linked to the VNet, or azure_report_dns_zone_id),
+#   and a CanNotDelete lock on the account.
+# An existing account was checked in report_storage_checks.yml and is never changed, except what is missing
+# above: soft delete or versioning turned on, the two lifecycle rules (other rules are kept), the container, the
+# role, the endpoint and its DNS, the lock. Nothing is ever deleted. The archive destination itself is made once by
+# an admin in Olympos (README › Scheduled reports).
+- name: Create the report storage account
+  ansible.builtin.command:
+    argv: [az, storage, account, create, --name, "{{ azure_report_storage_account }}", --resource-group, "{{ azure_resource_group }}",
+           --location, "{{ azure_location }}", --kind, StorageV2, --sku, Standard_ZRS, --public-network-access, Disabled,
+           --allow-shared-key-access, "false", --allow-blob-public-access, "false", --min-tls-version, TLS1_2,
+           --https-only, "true", --default-action, Deny, --bypass, None,
+           --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_report_sa_create
+  changed_when: true
+  when: olympos_report_sa_new
+
+# In check mode a new account is not created; its id is the one Azure would give it, and what lies below it
+# cannot be read.
+- name: Record the ids of the report storage
+  ansible.builtin.set_fact:
+    olympos_report_sa_id: >-
+      {{ olympos_report_sa_found.id
+         | default(olympos_report_rg_id ~ '/providers/Microsoft.Storage/storageAccounts/' ~ azure_report_storage_account) }}
+    olympos_report_rg_id: "{{ olympos_report_rg_id }}"
+    olympos_report_pending: "{{ ansible_check_mode and olympos_report_sa_new }}"
+  vars:
+    olympos_report_rg_id: /subscriptions/{{ azure_subscription_id }}/resourceGroups/{{ azure_resource_group }}
+    olympos_report_sa_found: >-
+      {{ olympos_az_report_sa_create.stdout | from_json
+         if olympos_report_sa_new and olympos_az_report_sa_create.stdout | default('') | length > 0 else olympos_report_sa }}
+
+- name: Record the container id
+  ansible.builtin.set_fact:
+    olympos_report_container_id: "{{ olympos_report_sa_id }}/blobServices/default/containers/{{ azure_report_container }}"
+
+# --- versioning and soft delete -----------------------------------------------------------------------------------
+- name: Read the blob service settings of the report storage account
+  ansible.builtin.command:
+    argv: [az, storage, account, blob-service-properties, show, --account-name, "{{ azure_report_storage_account }}",
+           --resource-group, "{{ azure_resource_group }}", --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_report_blob_props
+  changed_when: false
+  check_mode: false
+  when: not olympos_report_pending
+
+# Only what is off or shorter than 30 days is sent, so a longer soft delete set by the owner stays.
+- name: Turn on versioning and soft delete on the report storage account
+  ansible.builtin.command:
+    argv: >-
+      {{ [ 'az', 'storage', 'account', 'blob-service-properties', 'update', '--account-name', azure_report_storage_account,
+           '--resource-group', azure_resource_group ]
+         + ([] if p.isVersioningEnabled | default(false) else ['--enable-versioning', 'true'])
+         + ([] if p.deleteRetentionPolicy.enabled | default(false) and p.deleteRetentionPolicy.days | default(0) | int >= 30
+            else ['--enable-delete-retention', 'true', '--delete-retention-days', '30'])
+         + ([] if p.containerDeleteRetentionPolicy.enabled | default(false) and p.containerDeleteRetentionPolicy.days | default(0) | int >= 30
+            else ['--enable-container-delete-retention', 'true', '--container-delete-retention-days', '30'])
+         + ['--subscription', azure_subscription_id, '--output', 'none'] }}
+  vars:
+    p: "{{ {} if olympos_report_pending else olympos_az_report_blob_props.stdout | from_json }}"
+  changed_when: true
+  when: >-
+    olympos_report_pending
+    or not p.isVersioningEnabled | default(false)
+    or not (p.deleteRetentionPolicy.enabled | default(false) and p.deleteRetentionPolicy.days | default(0) | int >= 30)
+    or not (p.containerDeleteRetentionPolicy.enabled | default(false) and p.containerDeleteRetentionPolicy.days | default(0) | int >= 30)
+
+# --- container ----------------------------------------------------------------------------------------------------
+# container-rm goes through Azure Resource Manager: no data-plane role and no shared key are needed.
+- name: Look up the report container
+  ansible.builtin.command:
+    argv: [az, storage, container-rm, show, --storage-account, "{{ azure_report_storage_account }}", --resource-group,
+           "{{ azure_resource_group }}", --name, "{{ azure_report_container }}", --subscription, "{{ azure_subscription_id }}",
+           --output, json]
+  register: olympos_az_report_container
+  changed_when: false
+  check_mode: false
+  failed_when: >-
+    olympos_az_report_container.rc != 0
+    and olympos_az_report_container.stderr is not search('[(](ContainerNotFound|ResourceNotFound)[)]')
+  when: not olympos_report_pending
+
+- name: Create the report container
+  ansible.builtin.command:
+    argv: [az, storage, container-rm, create, --storage-account, "{{ azure_report_storage_account }}", --resource-group,
+           "{{ azure_resource_group }}", --name, "{{ azure_report_container }}", --public-access, "off",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  changed_when: true
+  when: olympos_report_pending or olympos_az_report_container.rc != 0
+
+# --- lifecycle ----------------------------------------------------------------------------------------------------
+- name: Read the lifecycle policy of the report storage account
+  ansible.builtin.command:
+    argv: [az, storage, account, management-policy, show, --account-name, "{{ azure_report_storage_account }}",
+           --resource-group, "{{ azure_resource_group }}", --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_report_policy
+  changed_when: false
+  check_mode: false
+  failed_when: >-
+    olympos_az_report_policy.rc != 0
+    and olympos_az_report_policy.stderr is not search('ManagementPolicyNotFound|[(]ResourceNotFound[)]|No ManagementPolicy found')
+  when: not olympos_report_pending
+
+- name: Work out the lifecycle policy
+  ansible.builtin.set_fact:
+    olympos_report_policy: >-
+      {{ (olympos_az_report_policy.stdout | from_json
+          if not olympos_report_pending and olympos_az_report_policy.rc == 0 else {})
+         | olympos_report_policy(azure_report_container, olympos_report_archive_days) }}
+
+# The policy is one document per account: the call writes it whole, with the account's other rules unchanged.
+- name: Write the lifecycle rules olympos-report and olympos-previous-versions
+  ansible.builtin.command:
+    argv: [az, storage, account, management-policy, create, --account-name, "{{ azure_report_storage_account }}",
+           --resource-group, "{{ azure_resource_group }}", --policy, "{{ olympos_report_policy.policy | to_json }}",
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  changed_when: true
+  when: olympos_report_policy.differs | bool
+
+# --- the server's role --------------------------------------------------------------------------------------------
+- name: Look up the report writer role
+  ansible.builtin.command:
+    argv: [az, role, definition, list, --name, "{{ olympos_report_role_name }}", --custom-role-only, "true",
+           --scope, "{{ olympos_report_rg_id }}", --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_report_role
+  changed_when: false
+  check_mode: false
+
+- name: Stop when the report writer role may delete or lacks a permission
+  ansible.builtin.fail:
+    msg: >-
+      The custom role '{{ olympos_report_role_name }}' exists, but its data actions are not those of
+      backup-storage.bicep's writer role (read, write, add, tags read and write; blobs/delete in notDataActions only).
+      The playbook never changes an existing role: fix it, or delete it so the next run creates it again.
+  vars:
+    olympos_report_role_perm: "{{ ((olympos_az_report_role.stdout | from_json)[0].permissions | default([{}]))[0] }}"
+  when: >-
+    olympos_az_report_role.stdout | from_json | length > 0
+    and (olympos_report_role_perm.dataActions | default([]) | sort != olympos_report_role_data_actions | sort
+         or olympos_report_role_not_data_actions | difference(olympos_report_role_perm.notDataActions | default([])) | length > 0)
+
+- name: Create the report writer role (read, write and tag, no delete)
+  ansible.builtin.command:
+    argv:
+      - az
+      - role
+      - definition
+      - create
+      - --role-definition
+      - >-
+        {{ {'Name': olympos_report_role_name,
+            'Description': 'Write and tag archived Olympos reports in ' ~ azure_report_storage_account ~ '. Cannot delete.',
+            'Actions': olympos_report_role_actions, 'NotActions': [],
+            'DataActions': olympos_report_role_data_actions, 'NotDataActions': olympos_report_role_not_data_actions,
+            'AssignableScopes': [olympos_report_rg_id]} | to_json }}
+      - --subscription
+      - "{{ azure_subscription_id }}"
+      - --output
+      - json
+  register: olympos_az_report_role_create
+  changed_when: true
+  when: olympos_az_report_role.stdout | from_json | length == 0
+
+- name: Record the report writer role
+  ansible.builtin.set_fact:
+    olympos_report_role_id: >-
+      {{ (olympos_az_report_role_create.stdout | from_json).name
+         if olympos_az_report_role_create.stdout | default('') | length > 0
+         else ((olympos_az_report_role.stdout | from_json) + [{}])[0].name | default('') }}
+
+- name: List the server identity's role on the report container
+  ansible.builtin.command:
+    argv: [az, role, assignment, list, --scope, "{{ olympos_report_container_id }}", --role, "{{ olympos_report_role_id }}",
+           --include-inherited, --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_report_assignment
+  changed_when: false
+  check_mode: false
+  when: olympos_server_principal_id | length > 0 and olympos_report_role_id | length > 0 and not olympos_report_pending
+
+# A new custom role and a new identity both take a while to be known everywhere in ARM.
+- name: Give the server identity the report writer role on the container
+  ansible.builtin.command:
+    argv: [az, role, assignment, create, --assignee-object-id, "{{ olympos_server_principal_id }}",
+           --assignee-principal-type, ServicePrincipal, --role, "{{ olympos_report_role_id }}", --scope,
+           "{{ olympos_report_container_id }}", --subscription, "{{ azure_subscription_id }}", --output, none]
+  register: olympos_az_report_assign
+  changed_when: true
+  retries: "{{ olympos_azure_retries }}"
+  delay: "{{ olympos_azure_retry_delay }}"
+  until: >-
+    olympos_az_report_assign.rc | default(0) == 0
+    or olympos_az_report_assign.stderr | default('') is not search('PrincipalNotFound|does not exist in the directory|RoleDefinitionDoesNotExist')
+  when: >-
+    olympos_server_principal_id | length > 0
+    and (olympos_az_report_assignment is skipped
+         or olympos_az_report_assignment.stdout | from_json | selectattr('principalId', 'equalto', olympos_server_principal_id) | list | length == 0)
+
+# --- private endpoint ---------------------------------------------------------------------------------------------
+- name: Look up the private endpoint of the report storage account
+  ansible.builtin.command:
+    argv: [az, network, private-endpoint, show, --name, "{{ olympos_report_pe_name }}", --resource-group, "{{ azure_resource_group }}",
+           --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_report_pe
+  changed_when: false
+  check_mode: false
+  failed_when: >-
+    olympos_az_report_pe.rc != 0
+    and olympos_az_report_pe.stderr is not search('[(](ResourceNotFound|ResourceGroupNotFound)[)]')
+
+- name: Stop when the private endpoint does not serve the report storage account
+  ansible.builtin.fail:
+    msg: >-
+      The private endpoint {{ olympos_report_pe_name }} exists, but it is not an approved blob endpoint of
+      {{ azure_report_storage_account }} in azure_report_subnet_id ({{ azure_report_subnet_id }}). The playbook never
+      changes an existing endpoint: delete it or fix it, then run the playbook again.
+  vars:
+    olympos_report_pe_found: "{{ olympos_az_report_pe.stdout | from_json }}"
+    olympos_report_pe_ok: >-
+      {{ olympos_report_pe_found.subnet.id | default('') | lower == azure_report_subnet_id | lower
+         and olympos_report_pe_found.privateLinkServiceConnections | default([])
+             | selectattr('privateLinkServiceId', 'defined')
+             | map(attribute='privateLinkServiceId') | map('lower') | list == [olympos_report_sa_id | lower]
+         and 'blob' in (olympos_report_pe_found.privateLinkServiceConnections[0].groupIds | default([]))
+         and olympos_report_pe_found.privateLinkServiceConnections[0].privateLinkServiceConnectionState.status | default('') == 'Approved' }}
+  when: olympos_az_report_pe.rc == 0 and not olympos_report_pe_ok | bool
+
+- name: Create the private endpoint of the report storage account
+  ansible.builtin.command:
+    argv: [az, network, private-endpoint, create, --name, "{{ olympos_report_pe_name }}", --resource-group, "{{ azure_resource_group }}",
+           --location, "{{ olympos_report_vnet.location }}", --subnet, "{{ azure_report_subnet_id }}",
+           --private-connection-resource-id, "{{ olympos_report_sa_id }}", --group-id, blob, --connection-name, blob,
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  changed_when: true
+  when: olympos_az_report_pe.rc != 0
+
+# --- private DNS --------------------------------------------------------------------------------------------------
+- name: Look up the private DNS zone in azure_resource_group
+  ansible.builtin.command:
+    argv: [az, network, private-dns, zone, show, --name, "{{ olympos_report_dns_zone_name }}", --resource-group,
+           "{{ azure_resource_group }}", --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_report_zone
+  changed_when: false
+  check_mode: false
+  failed_when: >-
+    olympos_az_report_zone.rc != 0
+    and olympos_az_report_zone.stderr is not search('[(](ResourceNotFound|ResourceGroupNotFound)[)]')
+  when: azure_report_dns_zone_id | length == 0
+
+- name: Create the private DNS zone {{ olympos_report_dns_zone_name }}
+  ansible.builtin.command:
+    argv: [az, network, private-dns, zone, create, --name, "{{ olympos_report_dns_zone_name }}", --resource-group,
+           "{{ azure_resource_group }}", --subscription, "{{ azure_subscription_id }}", --output, none]
+  changed_when: true
+  when: azure_report_dns_zone_id | length == 0 and olympos_az_report_zone.rc != 0
+
+- name: Record the private DNS zone
+  ansible.builtin.set_fact:
+    olympos_report_zone_id: >-
+      {{ azure_report_dns_zone_id if azure_report_dns_zone_id | length > 0
+         else olympos_report_rg_id ~ '/providers/Microsoft.Network/privateDnsZones/' ~ olympos_report_dns_zone_name }}
+    olympos_report_zone_pending: "{{ ansible_check_mode and azure_report_dns_zone_id | length == 0 and olympos_az_report_zone.rc != 0 }}"
+
+# A zone given in azure_report_dns_zone_id is the owner's: its links are theirs too.
+- name: List the VNet links of the private DNS zone
+  ansible.builtin.command:
+    argv: [az, network, private-dns, link, vnet, list, --zone-name, "{{ olympos_report_dns_zone_name }}", --resource-group,
+           "{{ azure_resource_group }}", --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_report_links
+  changed_when: false
+  check_mode: false
+  when: azure_report_dns_zone_id | length == 0 and not olympos_report_zone_pending
+
+- name: Link the private DNS zone to the VNet
+  ansible.builtin.command:
+    argv: [az, network, private-dns, link, vnet, create, --name, "olympos-{{ olympos_report_vnet.name }}", --zone-name,
+           "{{ olympos_report_dns_zone_name }}", --resource-group, "{{ azure_resource_group }}", --virtual-network,
+           "{{ olympos_report_vnet.id }}", --registration-enabled, "false", --subscription, "{{ azure_subscription_id }}",
+           --output, none]
+  register: olympos_az_report_link
+  changed_when: olympos_az_report_link.rc == 0
+  failed_when: false
+  when: >-
+    azure_report_dns_zone_id | length == 0
+    and (olympos_report_zone_pending
+         or olympos_az_report_links.stdout | from_json | map(attribute='virtualNetwork.id') | map('lower')
+            | select('equalto', olympos_report_vnet.id | lower) | list | length == 0)
+
+- name: Stop when the VNet cannot be linked to the private DNS zone
+  ansible.builtin.fail:
+    msg: >-
+      The VNet {{ olympos_report_vnet.name }} could not be linked to the private DNS zone {{ olympos_report_dns_zone_name }}
+      in {{ azure_resource_group }} ({{ olympos_az_report_link.stderr | olympos_az_error }}). A VNet takes one zone of that
+      name: if it is linked to one already (for example in a hub), set azure_report_dns_zone_id to that zone's resource
+      ID, and the endpoint's record is written there.
+  when: olympos_az_report_link is not skipped and olympos_az_report_link.rc != 0
+
+- name: List the DNS zone groups of the private endpoint
+  ansible.builtin.command:
+    argv: [az, network, private-endpoint, dns-zone-group, list, --endpoint-name, "{{ olympos_report_pe_name }}",
+           --resource-group, "{{ azure_resource_group }}", --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_report_zone_groups
+  changed_when: false
+  check_mode: false
+  when: olympos_az_report_pe.rc == 0
+
+- name: Stop when the private endpoint writes its record to another zone
+  ansible.builtin.fail:
+    msg: >-
+      The private endpoint {{ olympos_report_pe_name }} has a DNS zone group, but not for {{ olympos_report_zone_id }}.
+      The playbook never changes it: point it at that zone yourself, or set azure_report_dns_zone_id to the zone it uses.
+  when: olympos_az_report_zone_groups is not skipped and olympos_report_zone_groups | length > 0 and not olympos_report_zone_in_group
+  vars:
+    olympos_report_zone_groups: "{{ olympos_az_report_zone_groups.stdout | from_json }}"
+    olympos_report_zone_in_group: >-
+      {{ olympos_report_zone_id | lower in (olympos_report_zone_groups | map(attribute='privateDnsZoneConfigs') | flatten
+         | map(attribute='privateDnsZoneId') | map('lower') | list) }}
+
+# The zone group makes Azure write (and keep) the endpoint's A record in the zone.
+- name: Make the private endpoint write its DNS record to the zone
+  ansible.builtin.command:
+    argv: [az, network, private-endpoint, dns-zone-group, create, --endpoint-name, "{{ olympos_report_pe_name }}",
+           --resource-group, "{{ azure_resource_group }}", --name, default, --private-dns-zone, "{{ olympos_report_zone_id }}",
+           --zone-name, blob, --subscription, "{{ azure_subscription_id }}", --output, none]
+  changed_when: true
+  when: olympos_az_report_zone_groups is skipped or olympos_az_report_zone_groups.stdout | from_json | length == 0
+
+# --- lock ---------------------------------------------------------------------------------------------------------
+- name: List the locks of the report storage account
+  ansible.builtin.command:
+    argv: [az, lock, list, --resource-group, "{{ azure_resource_group }}", --resource, "{{ azure_report_storage_account }}",
+           --resource-type, Microsoft.Storage/storageAccounts, --subscription, "{{ azure_subscription_id }}", --output, json]
+  register: olympos_az_report_locks
+  changed_when: false
+  check_mode: false
+  when: not olympos_report_pending
+
+- name: Lock the report storage account against deletion
+  ansible.builtin.command:
+    argv: [az, lock, create, --name, "{{ olympos_report_lock_name }}", --lock-type, CanNotDelete, --resource-group,
+           "{{ azure_resource_group }}", --resource, "{{ azure_report_storage_account }}", --resource-type,
+           Microsoft.Storage/storageAccounts, --notes, Archived Olympos reports (olympos-ansible),
+           --subscription, "{{ azure_subscription_id }}", --output, none]
+  changed_when: true
+  when: >-
+    olympos_report_pending
+    or olympos_az_report_locks.stdout | from_json | selectattr('level', 'equalto', 'CanNotDelete') | list | length == 0

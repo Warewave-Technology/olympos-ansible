@@ -1,0 +1,41 @@
+{
+ "_comment": [
+  "Cases for tests/run_azure_cases.sh --cases tests/report_reach_cases.json: the server role's check that",
+  "the VM reaches the report storage account privately (tests/report_reach_only.yml), on a host with",
+  "ansible_connection: local. The account name is reserved (.invalid), so it never resolves; no case leaves this machine."
+ ],
+ "playbook": "tests/report_reach_only.yml",
+ "inventory": "tests/inventory/vm_local.yml",
+ "base_vars": {
+  "olympos_report_archive": "blob",
+  "azure_report_storage_account": "nosuchaccount.invalid",
+  "olympos_report_reach_delay": 0,
+  "olympos_report_reach_retries": 2
+ },
+ "base_state": {},
+ "cases": [
+  {
+   "name": "blob-not-private",
+   "expect": {
+    "ok": false,
+    "output": [
+     "nosuchaccount.invalid.blob.core.windows.net",
+     "not to the address of its private endpoint",
+     "FAILED - RETRYING"
+    ]
+   }
+  },
+  {
+   "name": "skip-check-config",
+   "vars": {
+    "olympos_skip_check_config": true
+   },
+   "expect": {
+    "ok": true,
+    "output_not": [
+     "private endpoint"
+    ]
+   }
+  }
+ ]
+}

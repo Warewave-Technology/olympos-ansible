@@ -1,0 +1,130 @@
+---
+# Where scheduled reports (Olympos v0.6) are archived, olympos_report_archive (README › Scheduled reports):
+#   local  a directory below backup.nfsRoot, which Olympos offers as an NFS mount of that name; an admin adds
+#          the NFS destination on it once in the UI. With olympos_report_archive_cleanup a daily timer deletes
+#          reports older than olympos_report_archive_days; without it the timer is removed again.
+#   blob   the storage account the azure role set up; this VM must reach it through its private endpoint.
+# The playbook never deletes the directory or what is in it, also when the mode changes: reports archived there
+# are read from there. The settings are checked in main.yml, before anything on the VM changes.
+- name: Create the local report archive
+  ansible.builtin.file:
+    path: "{{ olympos_nfs_root }}/{{ olympos_report_archive_dir }}"
+    state: directory
+    owner: olympos
+    group: olympos
+    mode: "0750"
+  when: olympos_report_archive == 'local'
+
+- name: Install the report archive cleanup
+  when: olympos_report_archive == 'local' and olympos_report_archive_cleanup | bool
+  block:
+    - name: Install the cleanup script
+      ansible.builtin.copy:
+        src: olympos-report-cleanup.sh
+        dest: "{{ olympos_report_cleanup_script }}"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the cleanup service and timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: /etc/systemd/system/{{ olympos_report_cleanup_unit }}.{{ item | regex_replace('^report-cleanup[.]', '') }}
+        owner: root
+        group: root
+        mode: "0644"
+      loop: [report-cleanup.service, report-cleanup.timer]
+      register: olympos_report_cleanup_units
+
+    - name: Enable the cleanup timer
+      ansible.builtin.systemd_service:
+        name: "{{ olympos_report_cleanup_unit }}.timer"
+        enabled: true
+        state: started
+        daemon_reload: "{{ olympos_report_cleanup_units is changed }}"
+
+- name: Remove the report archive cleanup
+  when: not (olympos_report_archive == 'local' and olympos_report_archive_cleanup | bool)
+  block:
+    - name: Look for the cleanup units and script
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ olympos_report_cleanup_files }}"
+      register: olympos_report_cleanup_found
+
+    - name: Stop and disable the cleanup timer
+      ansible.builtin.systemd_service:
+        name: "{{ olympos_report_cleanup_unit }}.timer"
+        enabled: false
+        state: stopped
+      when: olympos_report_cleanup_found.results[0].stat.exists
+
+    - name: Remove the cleanup units and script
+      ansible.builtin.file:
+        path: "{{ item.item }}"
+        state: absent
+      loop: "{{ olympos_report_cleanup_found.results | selectattr('stat.exists') | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+      register: olympos_report_cleanup_removed
+
+    # Right here, not in a handler: the removal and the reload belong together, also when a later task fails.
+    - name: Make systemd forget the cleanup units  # noqa: no-handler
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: olympos_report_cleanup_removed is changed
+
+# With public network access off, the account answers only through its private endpoint: its name must resolve
+# to a private address here (the private DNS zone the azure role linked to the VNet), and HTTPS must answer.
+# A public address means the VM does not use that zone. Skipped with olympos_skip_check_config, like the Key
+# Vault check.
+- name: Check that the VM reaches the report storage account privately
+  when:
+    - olympos_report_archive == 'blob'
+    - not olympos_skip_check_config | bool
+  vars:
+    olympos_report_blob_host: "{{ azure_report_storage_account }}.blob.core.windows.net"
+  block:
+    - name: Resolve the storage account from the VM
+      ansible.builtin.command:
+        argv: [getent, ahostsv4, "{{ olympos_report_blob_host }}"]
+      register: olympos_report_resolve
+      until: >-
+        olympos_report_resolve.rc == 0
+        and (olympos_report_resolve.stdout.split() + [''])[0] is match(olympos_private_ip_pattern)
+      retries: "{{ olympos_report_reach_retries }}"
+      delay: "{{ olympos_report_reach_delay }}"
+      changed_when: false
+      check_mode: false
+      failed_when: false
+
+    - name: Stop when the storage account does not resolve to a private address
+      ansible.builtin.fail:
+        msg: >-
+          {{ olympos_report_blob_host }} resolves on the VM to
+          {{ (olympos_report_resolve.stdout.split() + ['nothing'])[0] }}, not to the address of its private endpoint.
+          The account takes no traffic from public addresses. The VM must use the private DNS zone
+          privatelink.blob.core.windows.net that is linked to its VNet (Azure's DNS, 168.63.129.16, or a DNS server
+          that forwards to it). Fix the VM's DNS, then run the playbook again.
+      when: >-
+        olympos_report_resolve.rc != 0
+        or (olympos_report_resolve.stdout.split() + [''])[0] is not match(olympos_private_ip_pattern)
+
+    - name: Reach the storage account from the VM
+      ansible.builtin.uri:
+        url: https://{{ olympos_report_blob_host }}/
+        method: HEAD
+        timeout: 15
+        status_code: [-1]
+      register: olympos_report_reach
+      changed_when: false
+      check_mode: false
+      failed_when: false
+
+    - name: Stop when the VM cannot reach the storage account
+      ansible.builtin.fail:
+        msg: >-
+          {{ olympos_report_blob_host }} resolves to {{ (olympos_report_resolve.stdout.split() + [''])[0] }}, but HTTPS to it
+          does not answer ({{ olympos_report_reach.msg | default('') }}). Check the NSG of the private endpoint's
+          subnet (443 from the VM), then run the playbook again.
+      when: olympos_report_reach.status | default(-1) <= 0

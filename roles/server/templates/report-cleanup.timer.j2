@@ -1,0 +1,11 @@
+# Managed by olympos-ansible (olympos_report_archive_cleanup); removed when the cleanup is turned off.
+[Unit]
+Description=Daily cleanup of archived Olympos reports
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

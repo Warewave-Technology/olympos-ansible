@@ -29,6 +29,22 @@ olympos_kv_references: []             # keyVault.references (list of {ref, scope
 # PEM (certificate + key) of the service principal on the control node; only with olympos_azure_vm: false.
 olympos_sp_cert_path: ""
 
+# Where scheduled reports (Olympos v0.6) are archived (README › Scheduled reports): local, a directory on this
+# VM (the default), or blob, a storage account that the azure role sets up.
+olympos_report_archive: local
+# local: the directory /var/lib/olympos/nfs/<name>, which Olympos offers as the NFS mount <name>.
+olympos_report_archive_dir: reports
+# local: a daily timer deletes archived reports older than olympos_report_archive_days. Off by default.
+olympos_report_archive_cleanup: false
+# Days an archived report is kept: the local cleanup here, the lifecycle rule in blob mode. At least
+# reports.archiveRetentionYears (default 7 years, 2557 days).
+olympos_report_archive_days: 2557
+# blob: the storage account; the VM must reach it through its private endpoint (tasks/report_archive.yml),
+# tried 6 x 10 s, since the endpoint's DNS record of a new account may take a moment.
+azure_report_storage_account: ""
+olympos_report_reach_retries: 6
+olympos_report_reach_delay: 10
+
 # Where the package is copied to before it is installed from the file.
 olympos_package_dir: /var/tmp
 

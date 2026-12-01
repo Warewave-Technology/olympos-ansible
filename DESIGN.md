@@ -77,9 +77,9 @@ server that answers `/readyz`. Running it again with a newer tag upgrades.
 ## Non-goals
 
 - Backup storage (`backup-storage.bicep`), destinations, Slack channels and routes: done in the UI later.
-  (The Slack bot token reference and the dead man's switch URL are config keys and are covered above.) That
-  includes the `report` lifecycle tier of Olympos v0.6 (`reportDays`) and its email settings (*Settings › Email*,
-  or the `email` block through `olympos_extra_config`).
+  (The Slack bot token reference and the dead man's switch URL are config keys and are covered above.) So are
+  the email settings of Olympos v0.6 (*Settings › Email*, or the `email` block through `olympos_extra_config`).
+  The archive of scheduled reports was added later (*Report archive*, below).
 - NSG rules, DNS records, the VNet and subnet (firewalld on the VM: see *VM provisioning*). Creating the VM itself was added later, opt-in
   (below, *VM provisioning*).
 - Agents in clusters.
@@ -319,6 +319,44 @@ from nothing to a server answering `/readyz`, the VM included. Azure only (the e
 
 - Task layout of the `vm` role, retry counts for `run-command` and `wait_for_connection`, how the resolver is
   called (a filter in `filter_plugins/olympos.py` is fine), the exact `pause` text.
+
+## Report archive (added later, Olympos v0.6)
+
+Scheduled reports are archived to a destination of Olympos before they are viewed or sent. The owner, 2026-12-01:
+the reports are for information for now and may move to object storage when asked; until then they stay on disk,
+managed by Ansible behind a flag, and with the flag set to blob Ansible also sets up the blob side.
+
+- `olympos_report_archive: local | blob`, default `local`. `local` makes `/var/lib/olympos/nfs/<dir>` (default
+  `reports`, olympos:olympos 0750), which Olympos offers as an NFS mount; `blob` makes no directory.
+- The destination itself is Olympos data (made in *Settings › Destinations* or its API, and then picked in each
+  report's editor), not config: the playbook never writes to Olympos's database, so an admin adds it once. The
+  README names the fields.
+- Olympos reads every archived report from the destination it was written to. Switching to blob sends new reports
+  there; old ones stay on disk, and the playbook never deletes the directory. Copying files does not move reports.
+- Local retention: Olympos deletes nothing. An opt-in timer (`olympos_report_archive_cleanup`, off) deletes report
+  files older than `olympos_report_archive_days` (2557, at least `reports.archiveRetentionYears`), chosen by their
+  `.tags.json` sidecar and their place below a `reports/` directory. Turning it off removes the timer.
+- Blob, the owner's choices (2026-12-01): a storage account of its own for reports, created by the playbook (or
+  adopted, when it already has the hardening); the private endpoint and the private DNS zone (or an existing zone,
+  `azure_report_dns_zone_id`) by the playbook; no immutability policy on the container.
+- Blob follows `deploy/bicep/backup-storage.bicep` for what reports need, through `az` like the rest of the azure
+  role: the account settings, versioning and 30 days soft delete, the plain container, the `report` and
+  `previous-versions` lifecycle rules (the other tiers hold no reports), the writer role without delete, the private
+  endpoint, the CanNotDelete lock. One difference: the custom role is assignable in the resource group, not on the
+  account, since Microsoft documents management group, subscription and resource group as assignable scopes; it is
+  still assigned on the container only. No diagnostic settings (no Log Analytics workspace is known here) and no
+  Azure Policy.
+- The lifecycle policy is one document per account: the playbook rewrites it only when its two rules differ, and
+  keeps the other rules. An existing account, endpoint, role or zone group that does not match stops the run with
+  what to fix; nothing existing is changed or deleted, except additions (soft delete or versioning turned on, the
+  rules, the container, the role, the endpoint and its DNS, the lock).
+- On the VM, blob mode checks that the account's name resolves to a private address and that HTTPS answers,
+  before the service starts (skipped with `olympos_skip_check_config`).
+- Tests: fake-az cases in `tests/report_storage_cases.json` (fresh, check mode, adopted account with its own rules,
+  refusals, a hub DNS zone, a zone already linked, a role that propagates, local mode), the VM check in
+  `tests/report_reach_cases.json`, and in the container e2e the local directory and the cleanup timer (steps 6
+  and 7). Not tried on a real Azure: the real error text of a missing lifecycle policy, of a VNet linked to two
+  zones, and of a custom role that is not known yet are assumptions in the fake az.
 
 ## Approaches considered
 

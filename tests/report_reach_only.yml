@@ -1,0 +1,14 @@
+---
+# Runs only the server role's report archive tasks (roles/server/tasks/report_archive.yml) with
+# olympos_report_archive: blob for tests/run_azure_cases.sh --cases tests/report_reach_cases.json, on a host with
+# ansible_connection: local (tests/inventory/vm_local.yml). Nothing is created in blob mode; the cleanup removal
+# only looks for its files, which do not exist on the control node.
+- name: Check that the VM reaches the report storage account
+  hosts: olympos
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Report archive
+      ansible.builtin.include_role:
+        name: server
+        tasks_from: report_archive.yml

@@ -10,6 +10,21 @@ olympos_client_secret_name: olympos-oidc-client-secret
 olympos_service: olympos-server
 olympos_config_dir: /etc/olympos
 olympos_state_dir: /var/lib/olympos
+# backup.nfsRoot in config.yaml: Olympos offers every first-level directory below it as an NFS mount.
+olympos_nfs_root: "{{ olympos_state_dir }}/nfs"
+# The opt-in cleanup of a local report archive (olympos_report_archive_cleanup).
+olympos_report_cleanup_unit: olympos-report-cleanup
+olympos_report_cleanup_script: /usr/local/sbin/olympos-report-cleanup
+olympos_report_cleanup_files:   # the timer first: tasks/report_archive.yml stops it when it exists
+  - /etc/systemd/system/{{ olympos_report_cleanup_unit }}.timer
+  - /etc/systemd/system/{{ olympos_report_cleanup_unit }}.service
+  - "{{ olympos_report_cleanup_script }}"
+# Private IPv4 ranges (RFC 1918): where a private endpoint's address lies.
+olympos_private_ip_pattern: '^(10[.]|172[.](1[6-9]|2[0-9]|3[01])[.]|192[.]168[.])'
+# The shortest olympos_report_archive_days allowed: the server's report tier, reports.archiveRetentionYears
+# (default 7), in days.
+olympos_report_min_days: >-
+  {{ ((olympos_extra_config.reports.archiveRetentionYears | default(7) | float) * 365.25) | round(0, 'ceil') | int }}
 # The metrics listener doubles as the health endpoint (listen.metrics in config.yaml).
 olympos_metrics_listen: 127.0.0.1:9090
 

@@ -1,6 +1,6 @@
 """Filters that turn a release tag into the asset names the Olympos release workflow publishes, and that pick
-the olympos-self backup recover.yml restores, a resolver for the DNS wait of vm.yml, and a short form of an az
-error."""
+the olympos-self backup recover.yml restores, a resolver for the DNS wait of vm.yml, a short form of an az
+error, and the lifecycle policy of the report storage account."""
 from __future__ import annotations
 
 import json
@@ -141,6 +141,43 @@ def olympos_az_error(stderr, limit=200):
     return short if len(short) <= limit else short[:limit - 3] + "..."
 
 
+def _number(v):
+    """ARM returns the days of a lifecycle rule as floats (2557.0); compare them as integers."""
+    return int(v) if isinstance(v, float) and v.is_integer() else v
+
+
+def _covers(have, want):
+    """Whether have holds every value of want (dicts: key by key, lists and scalars: equal). ARM adds keys of
+    its own to a rule, which do not count."""
+    if isinstance(want, dict):
+        return isinstance(have, dict) and all(_covers(have.get(k), v) for k, v in want.items())
+    if isinstance(want, list):
+        return isinstance(have, list) and len(have) == len(want) and all(_covers(h, w) for h, w in zip(have, want))
+    return _number(have) == _number(want)
+
+
+def olympos_report_policy(existing, container, days, previous_days=1):
+    """The lifecycle policy of the report storage account, as deploy/bicep/backup-storage.bicep renders it for
+    reports: olympos-report deletes the current version of a blob tagged olympos-tier=report days after it was
+    written, olympos-previous-versions deletes previous versions in the container previous_days after they were
+    written. existing is the output of az storage account management-policy show ({} without a policy); its
+    other rules are kept. Returns {"differs": bool, "policy": {"rules": [...]}}."""
+    rules = [
+        {"name": "olympos-report", "enabled": True, "type": "Lifecycle", "definition": {
+            "filters": {"blobTypes": ["blockBlob"],
+                        "blobIndexMatch": [{"name": "olympos-tier", "op": "==", "value": "report"}]},
+            "actions": {"baseBlob": {"delete": {"daysAfterCreationGreaterThan": int(days)}}}}},
+        {"name": "olympos-previous-versions", "enabled": True, "type": "Lifecycle", "definition": {
+            "filters": {"blobTypes": ["blockBlob"], "prefixMatch": [container + "/"]},
+            "actions": {"version": {"delete": {"daysAfterCreationGreaterThan": int(previous_days)}}}}},
+    ]
+    have = ((existing or {}).get("policy") or {}).get("rules") or []
+    by_name = {r.get("name"): r for r in have}
+    differs = not all(_covers(by_name.get(r["name"]), r) for r in rules)
+    ours = {r["name"] for r in rules}
+    return {"differs": differs, "policy": {"rules": [r for r in have if r.get("name") not in ours] + rules}}
+
+
 class FilterModule:
     def filters(self):
         return {
@@ -152,4 +189,5 @@ class FilterModule:
             "olympos_resolve": olympos_resolve,
             "olympos_dns_wrong": olympos_dns_wrong,
             "olympos_az_error": olympos_az_error,
+            "olympos_report_policy": olympos_report_policy,
         }
