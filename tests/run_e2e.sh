@@ -22,8 +22,11 @@
 #   4  OLD  downgrade: refused ("downgrades are not supported"), nothing changed
 #   5  NEW  idempotency: PLAY RECAP shows changed=0
 #   6  NEW  olympos_report_archive_cleanup=true: the timer is installed, and its service deletes the reports older
-#           than 2557 days below /var/lib/olympos/nfs/reports and nothing else
-#   7  NEW  without it again: the timer, its service and the script are removed, the archive stays
+#           than 2557 days below /var/lib/olympos/nfs/reports and nothing else; olympos_ingest=true with an own
+#           certificate: config.yaml has listen.ingest and ingest (url on the gateway host, spillDir, the
+#           certificate), check-config accepts them, and on Rocky firewalld opens 9444/tcp
+#   7  NEW  without both again: the timer, its service and the script are removed, the archive stays; config.yaml
+#           has no ingest and the ingest certificate is gone
 # The containers (olympos-ans-e2e-*), their images and the temporary files are removed on exit, also on
 # failure. OLYMPOS_E2E_KEEP=1 keeps them (and the logs) for debugging.
 set -euo pipefail
@@ -326,10 +329,26 @@ PY
   require
 
   # 6. the opt-in cleanup of the local report archive
-  say "[$distro 6] $new with olympos_report_archive_cleanup: the timer deletes reports older than 2557 days"
-  playbook 6-cleanup -e "olympos_version=$new" -e olympos_skip_check_config=true -e olympos_report_archive_cleanup=true
+  say "[$distro 6] $new with olympos_report_archive_cleanup and olympos_ingest (own certificate)"
+  playbook 6-cleanup-ingest -e "olympos_version=$new" -e olympos_skip_check_config=true -e olympos_report_archive_cleanup=true \
+    -e olympos_ingest=true -e "olympos_ingest_tls_cert_path=$files/ui.crt" -e "olympos_ingest_tls_key_path=$files/ui.key"
   [ "$rc" -eq 0 ] && pass "the run succeeded" || { fail "the run failed (rc=$rc)"; tail_log; }
   require
+  # The ingest endpoint of native ClickHouse backups: the URL defaults to the gateway's host on 9444.
+  cfg="$(vm cat /etc/olympos/config.yaml)"
+  check "config.yaml sets listen.ingest :9444" grep -Eq "^ +ingest: '?:9444'?$" <<<"$cfg"
+  check "config.yaml sets ingest.url to the gateway host on 9444" grep -q 'url: https://olympos.test.invalid:9444' <<<"$cfg"
+  check "config.yaml sets ingest.spillDir" grep -q 'spillDir: /var/lib/olympos/ingest-spill' <<<"$cfg"
+  check "config.yaml names the ingest certificate" grep -q 'tlsCertFile: /etc/olympos/tls/ingest.crt' <<<"$cfg"
+  check "tls/ingest.crt is 640 root:olympos" file_is /etc/olympos/tls/ingest.crt 640 root:olympos
+  check "tls/ingest.key is 640 root:olympos" file_is /etc/olympos/tls/ingest.key 640 root:olympos
+  check "the spill directory is 750 olympos:olympos" file_is /var/lib/olympos/ingest-spill 750 olympos:olympos
+  cc="$(vm sh -c 'cd /var/lib/olympos && set -a && . /etc/olympos/environment && runuser -u olympos -- olympos-server check-config -db' 2>&1 || true)"
+  check "check-config accepts the ingest settings and reaches the key vault (got: $(head -c 200 <<<"$cc" | tr '\n' ' '))" \
+    grep -qF 'key vault: read the HMAC secret' <<<"$cc"
+  if [ "$distro" = rocky ]; then
+    check "firewalld opens 9444/tcp" grep -qw '9444/tcp' <<<"$(vm firewall-cmd --list-ports 2>&1 || true)"
+  fi
   check "the cleanup timer is enabled" test "$(vm systemctl is-enabled olympos-report-cleanup.timer 2>&1)" = enabled
   check "the cleanup timer is active" test "$(vm systemctl is-active olympos-report-cleanup.timer 2>&1)" = active
   check "the cleanup runs on the archive with 2557 days" \
@@ -359,9 +378,11 @@ PY
   require
 
   # 7. the cleanup turned off again
-  say "[$distro 7] $new without olympos_report_archive_cleanup: the timer is removed, the archive stays"
-  playbook 7-cleanup-off -e "olympos_version=$new" -e olympos_skip_check_config=true
+  say "[$distro 7] $new without both: the timer is removed, the archive stays, ingest is off"
+  playbook 7-cleanup-ingest-off -e "olympos_version=$new" -e olympos_skip_check_config=true
   [ "$rc" -eq 0 ] && pass "the run succeeded" || { fail "the run failed (rc=$rc)"; tail_log; }
+  check "config.yaml has no ingest settings" bash -c '! grep -q "ingest" <<<"$1"' _ "$(vm cat /etc/olympos/config.yaml)"
+  check "the ingest certificate and key are gone" vm sh -c '! ls /etc/olympos/tls/ingest.* 2>/dev/null'
   check "the cleanup timer, service and script are gone" vm sh -c '! ls /etc/systemd/system/olympos-report-cleanup.* /usr/local/sbin/olympos-report-cleanup 2>/dev/null'
   check "systemd no longer knows the timer" bash -c '! grep -q olympos-report-cleanup <<<"$1"' _ "$(vm systemctl list-timers --all --no-pager 2>&1)"
   check "the new report is still there" vm test -f "$base/reports/def-1/2026-11-01_2026-11-30/report.json"

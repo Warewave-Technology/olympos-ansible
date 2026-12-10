@@ -54,7 +54,7 @@
 # A restart or reload queued by a run that failed later (check-config, readyz, ...) is lost with that run,
 # and the next run changes nothing, so no notification is raised. The decision therefore does not rely on
 # notifications: files that the service reads at start (config, environment, certificate of the service
-# principal, target CA, drop-in) newer than its start time need a restart; the UI certificate and key newer
+# principal, target CA, drop-in) newer than its start time need a restart; the UI and ingest certificates and keys newer
 # than the later of the start and the last reload need a reload. force_handlers is not used: it would
 # restart with a configuration that check-config rejected. A service that is not active (stopped, or in
 # its restart loop) reads the files at its next start anyway.
@@ -76,6 +76,8 @@
     - /etc/systemd/system/olympos-server.service.d/bind.conf
     - "{{ olympos_config_dir }}/tls/ui.crt"
     - "{{ olympos_config_dir }}/tls/ui.key"
+    - "{{ olympos_config_dir }}/tls/ingest.crt"
+    - "{{ olympos_config_dir }}/tls/ingest.key"
     - /run/olympos-ansible-reloaded
   register: olympos_unit_files
   check_mode: false
@@ -89,9 +91,9 @@
     olympos_newest_restart_file: >-
       {{ (olympos_unit_files.results[0:5] | selectattr('stat.exists') | map(attribute='stat.mtime') | map('int') | list + [0]) | max }}
     olympos_newest_tls_file: >-
-      {{ (olympos_unit_files.results[5:7] | selectattr('stat.exists') | map(attribute='stat.mtime') | map('int') | list + [0]) | max }}
+      {{ (olympos_unit_files.results[5:9] | selectattr('stat.exists') | map(attribute='stat.mtime') | map('int') | list + [0]) | max }}
     olympos_last_reload: >-
-      {{ (olympos_unit_files.results[7:8] | selectattr('stat.exists') | map(attribute='stat.mtime') | map('int') | list + [0]) | max }}
+      {{ (olympos_unit_files.results[9:10] | selectattr('stat.exists') | map(attribute='stat.mtime') | map('int') | list + [0]) | max }}
 
 - name: Restart olympos-server, files are newer than its start
   ansible.builtin.systemd_service:
@@ -100,7 +102,7 @@
     daemon_reload: true
   when: olympos_unit_active | bool and olympos_newest_restart_file | int > olympos_unit_started | int
 
-- name: Reload olympos-server, the UI certificate is newer than its start and last reload
+- name: Reload olympos-server, a certificate is newer than its start and last reload
   ansible.builtin.shell: systemctl reload olympos-server && touch /run/olympos-ansible-reloaded  # noqa: command-instead-of-module
   changed_when: true
   when:

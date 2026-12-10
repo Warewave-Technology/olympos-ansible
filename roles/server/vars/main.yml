@@ -10,6 +10,13 @@ olympos_client_secret_name: olympos-oidc-client-secret
 olympos_service: olympos-server
 olympos_config_dir: /etc/olympos
 olympos_state_dir: /var/lib/olympos
+# ingest.url as written to config.yaml, and where parts that arrive out of order wait (ingest.spillDir; up to
+# 1 GiB per run, ingest.maxRuns runs).
+olympos_ingest_url_effective: >-
+  {{ olympos_ingest_url if olympos_ingest_url | length > 0
+     else 'https://' ~ (olympos_gateway_url | regex_replace(':[0-9]+$', '')) ~ ':' ~ olympos_ingest_port }}
+olympos_ingest_spill_dir: "{{ olympos_state_dir }}/ingest-spill"
+olympos_ingest_own_cert: "{{ olympos_ingest_tls_cert_path | length > 0 }}"
 # backup.nfsRoot in config.yaml: Olympos offers every first-level directory below it as an NFS mount.
 olympos_nfs_root: "{{ olympos_state_dir }}/nfs"
 # The opt-in cleanup of a local report archive (olympos_report_archive_cleanup).

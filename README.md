@@ -45,8 +45,8 @@ Azure rights of the signed-in account:
   fails for lack of rights, the run continues and prints the exact command for an administrator to run.
 
 Target VM: SSH access with a sudo-capable user and Python. Supported: Ubuntu 22.04/24.04, Debian 12,
-Rocky/Alma 9. When firewalld runs on the VM, the server role opens the UI port and 8443 in it; nothing else on
-the host firewall is touched. The playbook creates the VM only with `azure_vm_create`, and never NSG rules, VNets,
+Rocky/Alma 9. When firewalld runs on the VM, the server role opens the UI port and 8443 in it (and the ingest port
+with `olympos_ingest`); nothing else on the host firewall is touched. The playbook creates the VM only with `azure_vm_create`, and never NSG rules, VNets,
 subnets or DNS records, except the private DNS zone and record of the report storage account with
 `olympos_report_archive: blob` ([Blob](#blob)).
 
@@ -295,6 +295,35 @@ Rights of the signed-in account, besides those under [Prerequisites](#prerequisi
 `azure_resource_group` covers the account, the endpoint and the zone; `subnets/join/action` on the subnet and
 `virtualNetworks/join/action` on its VNet, for the endpoint and the zone link (*Network Contributor* on the VNet);
 *Owner* or *User Access Administrator* on `azure_resource_group` for the custom role, its assignment and the lock.
+
+## Native ClickHouse backups
+
+A ClickHouse job can take native backups: ClickHouse runs its own `BACKUP` and sends the files to the Olympos
+server's ingest endpoint, an S3 listener, and the server stores them in the job's destinations (Olympos's
+`docs/install.md` › Native ClickHouse backups). Without the endpoint ClickHouse jobs use the logical method. It is
+off unless `olympos_ingest: true`:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `olympos_ingest` | `false` | Turns the endpoint on: `listen.ingest` and `ingest` in `config.yaml`. Off again, both are left out and the server opens no ingest port. |
+| `olympos_ingest_port` | `9444` | The port the server listens on (1024 or higher). |
+| `olympos_ingest_url` | `https://<host of olympos_gateway_url>:<port>` | `ingest.url`, how ClickHouse reaches the endpoint. Its host needs a DNS record ClickHouse resolves to the VM. |
+| `olympos_ingest_tls_cert_path`, `olympos_ingest_tls_key_path` | empty | An own certificate and key on this machine for the host of the URL, copied to `/etc/olympos/tls/ingest.crt` and `.key` (a new one is picked up with a reload). Empty: Olympos's internal CA issues and renews the certificate. |
+
+The playbook also makes `/var/lib/olympos/ingest-spill` (`ingest.spillDir`, where parts that arrive out of order
+wait: up to 1 GiB per run, 4 runs by default, on the OS disk) and, where firewalld runs, opens the port in it
+(turning the endpoint off does not close it again). The other limits (`ingest.maxRuns`, `maxRunDuration`,
+`maxRunBytes`) keep the server's defaults unless you set them in `olympos_extra_config`. The key that signs the
+backups, `olympos-manifest`, is already there ([What is never rotated](#what-is-never-rotated)).
+
+What it leaves to you:
+
+- **The network.** ClickHouse connects to the endpoint directly, not through the agent: allow the ClickHouse hosts
+  or nodes to the VM on the port in the NSG, and their egress to it where a NetworkPolicy or a firewall restricts it.
+- **ClickHouse trusts the certificate.** With the internal CA, add the Olympos CA to ClickHouse's
+  `openSSL.client.caConfig` (Olympos's `docs/install.md` › ClickHouse trusts the endpoint); a restore target needs
+  it too. A certificate ClickHouse already trusts avoids this: when the UI certificate is a wildcard that covers the
+  ingest host, the same files can serve both.
 
 ## Recover a lost server
 

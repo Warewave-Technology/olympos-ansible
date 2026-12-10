@@ -4,7 +4,7 @@
   when their variable is set. auth.mode is entra, always written: this installer sets up Entra ID sign-in,
   and since Olympos v0.5 the server's default is local accounts (older servers ignore the key).
   keyVault.reportSigningKeyName and reports.typstBin (the typst of the package) are Olympos v0.6 keys;
-  older servers ignore them too.
+  older servers ignore them too. listen.ingest and ingest (native ClickHouse backups) only with olympos_ingest.
 #}
 {%- set key_vault = {
       'provider': 'azure',
@@ -57,6 +57,12 @@
     | combine({'slack': {'botTokenRef': olympos_slack_bot_token_ref}} if olympos_slack_bot_token_ref | length > 0 else {})
     | combine({'deadMansSwitch': {'url': olympos_dead_mans_switch_url}} if olympos_dead_mans_switch_url | length > 0 else {})
     | combine({'targetTLS': {'caBundleFile': olympos_config_dir ~ '/target-ca.crt'}} if olympos_target_ca_path | length > 0 else {})
+    | combine({'listen': {'ingest': ':' ~ olympos_ingest_port},
+               'ingest': {'url': olympos_ingest_url_effective, 'spillDir': olympos_ingest_spill_dir}
+                         | combine({'tlsCertFile': olympos_config_dir ~ '/tls/ingest.crt',
+                                    'tlsKeyFile': olympos_config_dir ~ '/tls/ingest.key'}
+                                   if olympos_ingest_own_cert | bool else {})}
+              if olympos_ingest | bool else {}, recursive=True)
 -%}
 # Managed by Ansible (olympos-ansible). Every run rewrites this file; change it through the inventory
 # (olympos_extra_config for anything the variables do not cover), not by hand.

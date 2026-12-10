@@ -29,6 +29,20 @@ olympos_kv_references: []             # keyVault.references (list of {ref, scope
 # PEM (certificate + key) of the service principal on the control node; only with olympos_azure_vm: false.
 olympos_sp_cert_path: ""
 
+# Native ClickHouse backups: the server's ingest endpoint, an S3 listener ClickHouse writes its BACKUP to
+# (README › Native ClickHouse backups). Off by default: without it the server opens no ingest port.
+olympos_ingest: false
+# The port of the listener (listen.ingest); 1024 or higher.
+olympos_ingest_port: 9444
+# How ClickHouse reaches the endpoint (ingest.url), https://host:port. Empty: the host of olympos_gateway_url on
+# olympos_ingest_port.
+olympos_ingest_url: ""
+# An own certificate and key for the endpoint on the control node, for the host of the URL (a certificate
+# ClickHouse already trusts). Empty: the internal CA of Olympos issues and renews one, and ClickHouse must trust
+# that CA.
+olympos_ingest_tls_cert_path: ""
+olympos_ingest_tls_key_path: ""
+
 # Where scheduled reports (Olympos v0.6) are archived (README › Scheduled reports): local, a directory on this
 # VM (the default), or blob, a storage account that the azure role sets up.
 olympos_report_archive: local

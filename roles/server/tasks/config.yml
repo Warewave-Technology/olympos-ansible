@@ -29,6 +29,47 @@
   no_log: true
   notify: Reload olympos-server
 
+# The ingest endpoint's own certificate, when it has one; without it the internal CA issues one (no file).
+- name: Install the ingest TLS certificate
+  ansible.builtin.copy:
+    src: "{{ olympos_ingest_tls_cert_path | expanduser }}"
+    dest: "{{ olympos_config_dir }}/tls/ingest.crt"
+    owner: root
+    group: olympos
+    mode: "0640"
+  when: olympos_ingest | bool and olympos_ingest_own_cert | bool
+  notify: Reload olympos-server
+
+- name: Install the ingest TLS private key
+  ansible.builtin.copy:
+    src: "{{ olympos_ingest_tls_key_path | expanduser }}"
+    dest: "{{ olympos_config_dir }}/tls/ingest.key"
+    owner: root
+    group: olympos
+    mode: "0640"
+  no_log: true
+  when: olympos_ingest | bool and olympos_ingest_own_cert | bool
+  notify: Reload olympos-server
+
+- name: Remove the ingest certificate when the endpoint has none of its own
+  ansible.builtin.file:
+    path: "{{ olympos_config_dir }}/tls/{{ item }}"
+    state: absent
+  loop: [ingest.crt, ingest.key]
+  when: not (olympos_ingest | bool and olympos_ingest_own_cert | bool)
+  notify: Restart olympos-server
+
+# Parts of a native run that arrive out of order wait here (ingest.spillDir), below the state directory the
+# unit may write to. Left in place when the endpoint is turned off; the server empties it at start.
+- name: Create the ingest spill directory
+  ansible.builtin.file:
+    path: "{{ olympos_ingest_spill_dir }}"
+    state: directory
+    owner: olympos
+    group: olympos
+    mode: "0750"
+  when: olympos_ingest | bool
+
 - name: Install the CA bundle for the targets
   ansible.builtin.copy:
     src: "{{ olympos_target_ca_path | expanduser }}"

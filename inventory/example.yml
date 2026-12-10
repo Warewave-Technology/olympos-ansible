@@ -66,6 +66,13 @@ all:
           #                                 # since Olympos v0.5 defaults to local accounts, which this installer does not set up)
           # olympos_skip_check_config: false  # skip `olympos-server check-config -db` after install
 
+          # --- Native ClickHouse backups (README › Native ClickHouse backups) ---
+          # olympos_ingest: false           # true: the ingest endpoint ClickHouse sends native backups to
+          # olympos_ingest_port: 9444       # its port (open it in the NSG for the ClickHouse hosts)
+          # olympos_ingest_url: ""          # how ClickHouse reaches it (default https://<gateway host>:<port>)
+          # olympos_ingest_tls_cert_path: ""  # own certificate for its host on this machine (default: Olympos' internal CA)
+          # olympos_ingest_tls_key_path: ""
+
           # --- Report archive (Olympos v0.6, README › Where reports are archived) ---
           # olympos_report_archive: local   # local: /var/lib/olympos/nfs/<dir> on the VM; blob: a storage account set up in Azure
           # olympos_report_archive_dir: reports  # local: the directory (the NFS mount to pick in Settings › Destinations)

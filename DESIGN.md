@@ -320,6 +320,23 @@ from nothing to a server answering `/readyz`, the VM included. Azure only (the e
 - Task layout of the `vm` role, retry counts for `run-command` and `wait_for_connection`, how the resolver is
   called (a filter in `filter_plugins/olympos.py` is fine), the exact `pause` text.
 
+## Native ClickHouse backups (added later)
+
+The owner, 2026-12-10: the playbook had no ingest setup; add it behind a flag.
+
+- `olympos_ingest`, default `false`: without it `config.yaml` has neither `listen.ingest` nor `ingest`, so the
+  server opens no ingest port and ClickHouse jobs stay logical (Olympos's default).
+- `ingest.url` defaults to the host of `olympos_gateway_url` on `olympos_ingest_port` (9444): the VM already has
+  that DNS name, and one name per VM keeps the internal CA's certificate simple. `olympos_ingest_url` overrides it,
+  for example for a load balancer in front.
+- The certificate: Olympos's internal CA by default (no file); an own certificate from the control node like the
+  UI's, reloaded with SIGHUP and part of the reload decision of tasks/service.yml.
+- `ingest.spillDir` is `/var/lib/olympos/ingest-spill`, like the Helm chart's volume, below the state directory
+  the unit may write to, instead of the unit's private /tmp.
+- Host firewall: the existing firewalld task opens the port where firewalld runs (the owner uses an NSG). The NSG
+  rule for the ClickHouse hosts, ClickHouse's trust of the CA and its egress are the owner's.
+- Tests: the container e2e turns it on with an own certificate (step 6) and off again (step 7).
+
 ## Report archive (added later, Olympos v0.6)
 
 Scheduled reports are archived to a destination of Olympos before they are viewed or sent. The owner, 2026-12-01:

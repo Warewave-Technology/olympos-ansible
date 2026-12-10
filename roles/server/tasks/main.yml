@@ -48,6 +48,20 @@
       reports.archiveRetentionYears in days ({{ olympos_report_min_days }}). blob needs azure_report_storage_account.
     quiet: true
 
+- name: Stop when the ingest settings are invalid
+  ansible.builtin.assert:
+    that:
+      - olympos_ingest_port | int >= 1024 and olympos_ingest_port | int <= 65535
+      - olympos_ingest_port | int not in [olympos_ui_port | int, 8443, 9090]
+      - olympos_ingest_url_effective is match('^https://[^/:?#]+(:[0-9]+)?$')
+      - (olympos_ingest_tls_cert_path | length > 0) == (olympos_ingest_tls_key_path | length > 0)
+    fail_msg: >-
+      With olympos_ingest: olympos_ingest_port ({{ olympos_ingest_port }}) is a port from 1024 up, not the UI port, 8443
+      or 9090; the ingest URL ({{ olympos_ingest_url_effective }}) is https://host or https://host:port, with no path;
+      olympos_ingest_tls_cert_path and olympos_ingest_tls_key_path are set together or not at all.
+    quiet: true
+  when: olympos_ingest | bool
+
 # The files on the control node. Paths from the inventory may start with ~.
 - name: Look for the TLS, service principal and CA files on the control node
   ansible.builtin.stat:
@@ -56,7 +70,10 @@
     {{ [{'var': 'olympos_tls_cert_path', 'path': olympos_tls_cert_path},
         {'var': 'olympos_tls_key_path', 'path': olympos_tls_key_path}]
        + ([] if olympos_azure_vm | bool else [{'var': 'olympos_sp_cert_path', 'path': olympos_sp_cert_path}])
-       + ([{'var': 'olympos_target_ca_path', 'path': olympos_target_ca_path}] if olympos_target_ca_path | length > 0 else []) }}
+       + ([{'var': 'olympos_target_ca_path', 'path': olympos_target_ca_path}] if olympos_target_ca_path | length > 0 else [])
+       + ([{'var': 'olympos_ingest_tls_cert_path', 'path': olympos_ingest_tls_cert_path},
+           {'var': 'olympos_ingest_tls_key_path', 'path': olympos_ingest_tls_key_path}]
+          if olympos_ingest | bool and olympos_ingest_own_cert | bool else []) }}
   loop_control:
     label: "{{ item.var }}"
   register: olympos_local_files

@@ -1,6 +1,7 @@
 ---
 # When firewalld runs on the VM (Rocky/Alma images may ship it enabled), the NSG alone does not let anyone in:
-# open the UI port and the agent gateway (8443, config.yaml.j2), permanently and at once. Nothing else is
+# open the UI port and the agent gateway (8443, config.yaml.j2), and with olympos_ingest the ingest port,
+# permanently and at once. A port is never closed again (turning ingest off leaves it). Nothing else is
 # touched, and a VM without firewalld (or with it stopped) gets nothing.
 - name: Ask whether firewalld runs
   # Only asks; the systemd module would fail on a VM without the firewalld unit.
@@ -10,13 +11,11 @@
   failed_when: false
   check_mode: false
 
-- name: Open the UI port and 8443 in firewalld
+- name: Open the UI port, 8443 and the ingest port in firewalld
   ansible.posix.firewalld:
     port: "{{ item }}/tcp"
     permanent: true
     immediate: true
     state: enabled
-  loop:
-    - "{{ olympos_ui_port }}"
-    - 8443
+  loop: "{{ [olympos_ui_port, 8443] + ([olympos_ingest_port] if olympos_ingest | bool else []) }}"
   when: olympos_firewalld_state.stdout | trim == 'active'
