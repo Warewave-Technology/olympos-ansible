@@ -56,12 +56,18 @@
         state: directory
         mode: "0755"
 
+    # GitHub's release downloads answer 502 or 503 now and then (also for a file already in the cache, which
+    # get_url asks about again): those are tried again, 5 times 10 s apart; any other failure stops at once.
     - name: Download the package, its signature bundle and the checksum list
       ansible.builtin.get_url:
         url: "{{ olympos_release_url }}/{{ item }}"
         dest: "{{ olympos_release_dir }}/{{ item }}"
         mode: "0644"
         timeout: "{{ olympos_download_timeout }}"
+      register: olympos_release_download
+      retries: "{{ olympos_download_retries }}"
+      delay: "{{ olympos_download_retry_delay }}"
+      until: olympos_release_download is succeeded or olympos_release_download.status_code | default(0) | int < 500
       loop:
         - "{{ olympos_sums_name }}"
         - "{{ olympos_package_name }}.sigstore.json"

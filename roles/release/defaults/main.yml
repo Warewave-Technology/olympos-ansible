@@ -14,3 +14,6 @@ olympos_cosign_oidc_issuer: https://token.actions.githubusercontent.com
 
 # Seconds per network read while downloading (packages are about 200 MB; be generous on slow links).
 olympos_download_timeout: 600
+# Downloads GitHub answers with a 5xx are tried again: 5 x 10 s.
+olympos_download_retries: 5
+olympos_download_retry_delay: 10
