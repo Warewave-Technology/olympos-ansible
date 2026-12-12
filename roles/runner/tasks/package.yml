@@ -1,0 +1,39 @@
+---
+# The package was verified on the control node (release role, olympos_release_package: olympos-runner). It is copied
+# to the VM and installed from the file; an upgrade restarts the service itself (its post-install script) and keeps
+# runner.yaml and the identity.
+- name: Install the package
+  when: olympos_runner_installed_version | length == 0 or olympos_runner_installed_semver != olympos_runner_target_semver
+  block:
+    - name: Copy the verified package to the VM
+      ansible.builtin.copy:
+        src: "{{ olympos_package_path }}"
+        dest: "{{ olympos_runner_package_dir }}/{{ olympos_package_name }}"
+        mode: "0644"
+
+    - name: Install the package (Debian family)
+      ansible.builtin.apt:
+        deb: "{{ olympos_runner_package_dir }}/{{ olympos_package_name }}"
+        state: present
+      when: olympos_vm_family == 'debian'
+
+    # The RPM carries no signature of its own: authenticity was proven on the control node (SHA-256 and cosign).
+    - name: Install the package (RedHat family)
+      ansible.builtin.dnf:
+        name: "{{ olympos_runner_package_dir }}/{{ olympos_package_name }}"
+        state: present
+        disable_gpg_check: true
+      when: olympos_vm_family == 'redhat'
+
+    - name: Remove the copied package
+      ansible.builtin.file:
+        path: "{{ olympos_runner_package_dir }}/{{ olympos_package_name }}"
+        state: absent
+
+# The package adds the runner's user to the docker group only when the group exists when it is installed.
+- name: Let the runner's user use Docker
+  ansible.builtin.user:
+    name: "{{ olympos_runner_user }}"
+    groups: docker
+    append: true
+  register: olympos_runner_docker_group

@@ -1,0 +1,23 @@
+---
+# For tests/run_e2e.sh: the runner play's CA step (roles/runner/tasks/ca.yml) against the server container, as a
+# runner whose olympos_runner_server is that container. Writes the --ca value it worked out to runner_ca_out.
+- name: Read the Olympos CA the way the runner play does
+  hosts: olympos
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Read the CA from the server's database
+      ansible.builtin.include_role:
+        name: runner
+        tasks_from: ca.yml
+      vars:
+        olympos_runner_server: "{{ inventory_hostname }}"
+
+    - name: Write the CA value
+      ansible.builtin.copy:
+        content: "{{ olympos_runner_ca_effective }}"
+        dest: "{{ runner_ca_out }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      changed_when: false  # test plumbing

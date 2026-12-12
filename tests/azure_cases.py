@@ -84,15 +84,17 @@ SECRET_TASK_MARKERS = [
     (re.compile(r"openssl rand"), "generates the HMAC key"),
     # identity.yml names the PEM path olympos_sp_pem only in the task that reads the PEM.
     (re.compile(r"olympos_sp_pem"), "reads the service principal PEM"),
+    # roles/runner/tasks/enroll.yml: asks for, takes and passes on a restore runner's install token.
+    (re.compile(r"echo: false|olympos_runner_token_effective:|stdin: .*olympos_runner_token"), "sees a runner's install token"),
 ]
 
 
 def static_no_log_check():
-    """Every task that sees the client secret, the HMAC value or the SP PEM has no_log: true."""
+    """Every task that sees the client secret, the HMAC value, the SP PEM or a runner's install token has no_log: true."""
     problems = []
     seen = 0
     files = [os.path.join(ROOT, "roles", role, "tasks", fn)
-             for role in ("azure", "recover_azure")
+             for role in ("azure", "recover_azure", "runner")
              for fn in sorted(os.listdir(os.path.join(ROOT, "roles", role, "tasks")))]
     for path in files:
         fn = os.path.relpath(path, os.path.join(ROOT, "roles"))
@@ -108,8 +110,8 @@ def static_no_log_check():
                         name = re.search(r"- name: (.*)", part)
                         problems.append("{}: task '{}' {} but has no 'no_log: true'".format(
                             fn, name.group(1) if name else "?", why))
-    if seen < 3:
-        problems.append("expected at least 3 secret-handling tasks in roles/*/tasks, found {}".format(seen))
+    if seen < 6:
+        problems.append("expected at least 6 secret-handling tasks in roles/*/tasks, found {}".format(seen))
     return problems
 
 
@@ -402,6 +404,29 @@ def check_vm_created(state, v, facts, ctx):
     check_known_host_written(state, v, facts, ctx)
 
 
+def check_runner_vm_created(state, v, facts, ctx):
+    """A restore runner's VM: the server's options, plus the data disk at LUN 0 with a SKU per disk, encryption at
+    host when asked, and no identity."""
+    vm = the_vm(state, v)
+    c = vm["create"]
+    size = str(v["azure_vm_data_disk_size_gb"])
+    want = {"--subnet": [v["azure_vm_subnet_id"]], "--image": [v["azure_vm_image"]], "--location": [v["azure_location"]],
+            "--admin-username": [v["ansible_user"]], "--public-ip-address": [""], "--nsg": [""],
+            "--authentication-type": ["ssh"], "--security-type": ["TrustedLaunch"],
+            "--storage-sku": ["os=Premium_LRS", "0=" + v.get("azure_vm_data_disk_sku", "Premium_LRS")],
+            "--data-disk-sizes-gb": [size]}
+    if v.get("azure_vm_encryption_at_host"):
+        want["--encryption-at-host"] = ["true"]
+    for k, val in want.items():
+        assert_(c.get(k) == val, "vm create {} = {!r}, expected {!r}".format(k, c.get(k), val))
+    if not v.get("azure_vm_encryption_at_host"):
+        assert_("--encryption-at-host" not in c, "vm create got --encryption-at-host without azure_vm_encryption_at_host")
+    assert_(vm["dataDisks"] == [{"lun": 0, "diskSizeGb": int(size)}], "data disks {}".format(vm["dataDisks"]))
+    assert_(not vm["userAssignedIdentities"], "the runner VM got an identity")
+    check_vm_facts(vm, v, facts)
+    check_known_host_written(state, v, facts, ctx)
+
+
 def check_vm_adopted(state, v, facts, ctx):
     vm = the_vm(state, v)
     before = dict(ctx["initial_state"]["vms"]["{}/{}".format(v["azure_vm_resource_group"], v["azure_vm_name"])])
@@ -479,6 +504,7 @@ def check_report_storage(state, v, facts, ctx):
 CHECKS = {
     "report_storage": check_report_storage,
     "vm_created": check_vm_created,
+    "runner_vm_created": check_runner_vm_created,
     "vm_adopted": check_vm_adopted,
     "known_host_written": check_known_host_written,
     "dump_matches_choice": check_dump_matches_choice,

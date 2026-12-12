@@ -7,8 +7,9 @@ with Entra ID: the config it writes sets `auth.mode: entra` explicitly, because 
 local accounts. Local accounts are not supported by this installer yet. Running
 it again with a newer tag upgrades. It can also create the Azure VM itself, in a subnet you give it, so one run
 goes from nothing to `/readyz` ([Create the VM](#create-the-vm)). When the VM is lost, `recover.yml` rebuilds the server on a new one from the
-existing Azure objects and the latest Olympos self backup ([Recover a lost server](#recover-a-lost-server)). See
-[DESIGN.md](DESIGN.md) for the decisions behind it.
+existing Azure objects and the latest Olympos self backup ([Recover a lost server](#recover-a-lost-server)). It also
+sets up restore runners, the VMs that run Olympos v0.7's restore tests, and can create their VMs
+([Restore runners](#restore-runners)). See [DESIGN.md](DESIGN.md) for the decisions behind it.
 
 ## Prerequisites
 
@@ -45,7 +46,7 @@ Azure rights of the signed-in account:
   fails for lack of rights, the run continues and prints the exact command for an administrator to run.
 
 Target VM: SSH access with a sudo-capable user and Python. Supported: Ubuntu 22.04/24.04, Debian 12,
-Rocky/Alma 9. When firewalld runs on the VM, the server role opens the UI port and 8443 in it (and the ingest port
+Rocky/Alma 9 (also for a restore runner, which needs an empty data disk). When firewalld runs on the VM, the server role opens the UI port and 8443 in it (and the ingest port
 with `olympos_ingest`); nothing else on the host firewall is touched. The playbook creates the VM only with `azure_vm_create`, and never NSG rules, VNets,
 subnets or DNS records, except the private DNS zone and record of the report storage account with
 `olympos_report_archive: blob` ([Blob](#blob)).
@@ -67,8 +68,9 @@ ANSIBLE_CONFIG=~/olympos-ansible/ansible.cfg ansible-playbook -i ~/olympos-ansib
 
 Otherwise `site.yml`, `recover.yml` and `vm.yml` stop at the first task and say so.
 
-The inventory has one group, `olympos`, with one VM. Two parts run on their own with tags: `--tags release`
-(download and verify only) and `--tags azure` (the Azure resources only). The facts play always runs. There is
+The inventory has the group `olympos`, with one VM, and the group `olympos_runners` with its restore runners (none,
+or one host per runner VM). Three parts run on their own with tags: `--tags release` (download and verify only),
+`--tags azure` (the Azure resources only) and `--tags runner` (the restore runners only). The VM and facts plays always run. There is
 no `--tags server`: the server play needs the facts of the earlier plays and values they produce (the identity,
 the vault, the app), so to re-render the config or reinstall, run the whole playbook; it is idempotent.
 
@@ -172,19 +174,28 @@ python3 -m unittest tests/test_filters.py                         # filters (ass
 tests/run_azure_cases.sh                                           # the azure role, ~20 cases
 tests/run_azure_cases.sh --cases tests/recover_cases.json          # recover_azure and recover_backup
 tests/run_azure_cases.sh --cases tests/vm_cases.json               # vm.yml (create or adopt the VM)
+tests/run_azure_cases.sh --cases tests/runner_vm_cases.json        # vm.yml for a restore runner (its data disk)
 tests/run_azure_cases.sh --cases tests/server_reach_cases.json     # the server role's Key Vault check
 tests/run_azure_cases.sh --cases tests/report_storage_cases.json   # the azure role with olympos_report_archive: blob
 tests/run_azure_cases.sh --cases tests/report_reach_cases.json     # the server role's check of the report storage
 tests/run_e2e.sh                                                   # site.yml on Ubuntu and Rocky containers
 tests/run_recover_e2e.sh                                           # recover.yml on Ubuntu and Rocky containers
+tests/run_runner_e2e.sh                                            # a restore runner on OrbStack machines, enrolled in the lab
 ```
 
 The two `run_*e2e.sh` scripts start systemd containers (`docker`, `community.docker`) and download the release
-packages and PostgreSQL from the internet; each takes a while. By default they install v0.5.0 and upgrade to
-v0.6.0 (`run_recover_e2e.sh`: v0.6.0). Other releases:
+packages and PostgreSQL from the internet; each takes a while. By default they install v0.6.3 and upgrade to
+v0.7.0 (`run_recover_e2e.sh`: v0.7.0). Other releases:
 `OLYMPOS_E2E_OLD=v0.1.0-rc.4 OLYMPOS_E2E_NEW=v0.1.0 tests/run_e2e.sh` and `OLYMPOS_E2E_VERSION=v0.5.0 tests/run_recover_e2e.sh`.
 From v0.5 on, the upgrade step also checks that check-config and the server's log carry no `auth.mode` warning;
 from v0.6 on, that the `olympos` user runs the packaged Typst and check-config has no `reports.typstBin` warning.
+`run_e2e.sh` also reads the Olympos CA from the server's database the way the runner play does.
+
+`run_runner_e2e.sh` needs the Olympos repository's e2e lab (the kind cluster `olympos-lab`, `test/e2e/run.sh`) and
+OrbStack. Per distro (Ubuntu 24.04, Rocky 9) it makes a new OrbStack machine with a loop device as the data disk,
+runs `site.yml`'s runner play against it, adds the runner in the lab through its API (as *Add runner* does), and
+checks that the lab lists it online with a working disk quota; then it revokes and deletes the runner and the
+machine. `OLYMPOS_E2E_VERSION` picks the release (default v0.7.0).
 
 ## Upgrade
 
@@ -197,6 +208,10 @@ downgrades).
 The first start of v0.6 runs migrations 00037 to 00042 and then fills the new daily metrics table from the
 existing data, in the background. The server is ready before that ends, so the run's wait for `/readyz` is the
 usual one; the first reports come from the filled table.
+
+v0.7 adds migrations 00043 and 00044 (restore runners and restore tests, off for every job) and needs nothing else
+on the server. Its restore runners are upgraded by the same run, after the server
+([Restore runners](#restore-runners)).
 
 ## Scheduled reports (Olympos v0.6)
 
@@ -324,6 +339,55 @@ What it leaves to you:
   `openSSL.client.caConfig` (Olympos's `docs/install.md` › ClickHouse trusts the endpoint); a restore target needs
   it too. A certificate ClickHouse already trusts avoids this: when the UI certificate is a wildcard that covers the
   ingest host, the same files can serve both.
+
+## Restore runners
+
+Olympos v0.7 can test a backup job's latest backup on a schedule: it restores it into a throwaway PostgreSQL or
+ClickHouse server on a **restore runner**, a VM of its own with Docker next to the server, checks it and has the
+server removed (Olympos's `docs/install-runner.md` and `docs/restore.md` › Restore tests). Read the runner's
+security model before you add one: a runner holds production data while a test runs, and Docker access on it is
+root, so it runs nothing else.
+
+Each runner is a host in the group `olympos_runners` ([inventory/example.yml](inventory/example.yml)). `site.yml`
+sets them up after the server, so an upgrade reaches the server first, as the upgrade notes ask;
+`--tags runner` runs only the runners. Per runner it:
+
+1. with `azure_vm_create: true`, creates (or adopts) the VM as for the server ([Create the VM](#create-the-vm)), with
+   a data disk at LUN 0 (`azure_vm_data_disk_size_gb`, required; `azure_vm_data_disk_sku`), no managed identity and
+   no DNS wait. Azure encrypts managed disks at rest; `azure_vm_encryption_at_host: true` adds encryption at host
+   (the subscription needs the feature `Microsoft.Compute/EncryptionAtHost`). An adopted VM without a data disk at
+   LUN 0 stops the run;
+2. formats the data disk (`olympos_runner_data_disk`, default `/dev/disk/azure/scsi1/lun0`) with XFS, only when it
+   holds nothing, and mounts it on `/var/lib/docker` with `pquota`: the disk bound of every test. A disk with a
+   filesystem or partitions, or a `/var/lib/docker` that already has data, stops the run; it never erases or moves
+   anything;
+3. writes `/etc/docker/daemon.json` (`userns-remap`, no containerd image store, plus `olympos_runner_docker_daemon`)
+   and installs Docker Engine from Docker's repository (its key checked by fingerprint), unless Docker is already
+   there; then checks `docker info` for `userns` and `overlay2`;
+4. installs the runner package of the server's `olympos_version`, verified like the server's (SHA-256 list and
+   cosign), and writes `/etc/olympos-runner/runner.yaml` (the gateway, and the ingest endpoint for native ClickHouse
+   restores when the server has `olympos_ingest`; `olympos_runner_limits_share`, `olympos_runner_limits_rootfs_bytes`);
+5. enrolls it once, then starts it and waits until it is connected.
+
+**The install token** is an admin's step in Olympos: *Settings › Restore runners › Add runner*, with the name of
+`olympos_runner_name`, shows an install command whose last part is a one-time token (`olyr_…`, valid for an hour).
+Run the playbook in a terminal and paste the token when it asks (it is not echoed), or pass it as
+`olympos_runner_token` with ansible-vault or `-e`; ignore the command itself, the playbook does what it says. The
+CA the runner trusts is read from the server's database over SSH, not taken from the network. A runner that is
+enrolled needs no token again; one whose certificate expired (offline for 30 days) is revoked, deleted and added
+again in Olympos, and the run says so.
+
+What it leaves to you:
+
+- **The network.** The runner only dials out: allow outbound from its subnet to the server's 8443 (and its ingest
+  port for native ClickHouse restores), and to Docker's repository and registry (`download.docker.com`,
+  `registry-1.docker.io`, `auth.docker.io`, `production.cloudflare.docker.com`), or the registry of the images
+  you approve. No inbound port, except SSH for Ansible.
+- **In Olympos:** approving images, a runner's source CIDR and its caps (*Settings › Restore runners* and the API),
+  and turning tests on per job (*Test restores* in the backup wizard). The server's `restoreRunners` and
+  `restoreTests` settings keep their defaults unless you set them in `olympos_extra_config`. On a VM the gateway
+  sees the runner's own address, so a source CIDR of the runner subnet works as it is.
+- **Revoking and wiping a runner** (Olympos's `docs/install-runner.md` › Revoke and wipe), and deleting its VM.
 
 ## Recover a lost server
 

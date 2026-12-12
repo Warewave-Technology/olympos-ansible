@@ -4,7 +4,7 @@
 #   tests/run_e2e.sh                 both distros
 #   tests/run_e2e.sh rocky           only these
 #   OLYMPOS_E2E_OLD=v0.4.1 OLYMPOS_E2E_NEW=v0.5.0 tests/run_e2e.sh
-#                                    other releases (default: v0.5.0 and v0.6.0); NEW must be newer
+#                                    other releases (default: v0.6.3 and v0.7.0); NEW must be newer
 # Needs docker, ansible with community.docker, cosign (OLYMPOS_COSIGN_BIN, default: cosign), openssl,
 # python3 and network access (GitHub releases, apt.postgresql.org / download.postgresql.org). The first
 # run downloads the OLD and NEW packages of the machine's architecture (about 200 MB each)
@@ -20,7 +20,8 @@
 #           check-config by hand has no auth.mode warning and the server logs sign-in mode entra; from v0.6 on,
 #           the olympos user runs the packaged Typst and check-config has no reports.typstBin warning
 #   4  OLD  downgrade: refused ("downgrades are not supported"), nothing changed
-#   5  NEW  idempotency: PLAY RECAP shows changed=0
+#   5  NEW  idempotency: PLAY RECAP shows changed=0; then a test CA in the database's pki_ca is read the way the
+#           runner play reads it (tests/runner_ca_only.yml) and comes back as base64 of its PEM
 #   6  NEW  olympos_report_archive_cleanup=true: the timer is installed, and its service deletes the reports older
 #           than 2557 days below /var/lib/olympos/nfs/reports and nothing else; olympos_ingest=true with an own
 #           certificate: config.yaml has listen.ingest and ingest (url on the gateway host, spillDir, the
@@ -49,8 +50,8 @@ done
 cosign_bin="${OLYMPOS_COSIGN_BIN:-cosign}"
 "$cosign_bin" version >/dev/null 2>&1 || { echo "cannot run cosign ($cosign_bin): install it or set OLYMPOS_COSIGN_BIN" >&2; exit 2; }
 
-old="${OLYMPOS_E2E_OLD:-v0.5.0}"
-new="${OLYMPOS_E2E_NEW:-v0.6.0}"
+old="${OLYMPOS_E2E_OLD:-v0.6.3}"
+new="${OLYMPOS_E2E_NEW:-v0.7.0}"
 # The package version of a release tag: v0.1.0-rc.4 -> 0.1.0~rc.4-1 (deb and rpm alike).
 pkg_of() { local v="${1#v}"; printf '%s-1' "${v/-rc/~rc}"; }
 # at_least <tag> <tag>: the first is the second or newer (an rc counts as its release).
@@ -326,6 +327,24 @@ PY
   check "PLAY RECAP: changed=0 (every host, localhost included; got $(changed_total))" test "$(changed_total)" = 0
   check "PLAY RECAP: failed=0 unreachable=0" test "$(failed_total)" = 0
   check "package version still $new_pkg" test "$(pkg_version)" = "$new_pkg"
+  require
+
+  # The runner play's CA, read from the server's database (the test server never gets far enough to make its own).
+  openssl req -x509 -newkey rsa:2048 -nodes -subj "/CN=Olympos Internal CA e2e" -days 30 \
+    -keyout "$work/ca.key" -out "$work/ca.pem" >/dev/null 2>&1
+  der_hex="$(openssl x509 -in "$work/ca.pem" -outform DER | od -An -v -tx1 | tr -d ' \n')"
+  vm runuser -u postgres -- psql -d olympos -qc "insert into pki_ca (id, cert_der, key_ciphertext, wrapped_dek, kek_version)
+    values (1, '\\x$der_hex', '\\x00', '\\x00', 'e2e')" >/dev/null
+  set +e
+  ANSIBLE_NOCOLOR=1 OLYMPOS_E2E_CONTAINER="$container" ansible-playbook -i "$here/inventory/containers.yml" \
+    "$here/runner_ca_only.yml" -e "runner_ca_out=$work/ca.b64" >"$work/$distro-ca.log" 2>&1
+  ca_rc=$?
+  set -e
+  vm runuser -u postgres -- psql -d olympos -qc "delete from pki_ca where id = 1 and kek_version = 'e2e'" >/dev/null
+  [ "$ca_rc" -eq 0 ] && pass "the runner play's CA step read pki_ca" || { fail "the CA step failed (rc=$ca_rc)"; tail -20 "$work/$distro-ca.log"; }
+  check "its --ca value is base64 of the CA's PEM" \
+    test "$(base64 -d < "$work/ca.b64" | openssl x509 -outform DER | openssl dgst -sha256 -r | cut -d' ' -f1)" \
+    = "$(openssl x509 -in "$work/ca.pem" -outform DER | openssl dgst -sha256 -r | cut -d' ' -f1)"
   require
 
   # 6. the opt-in cleanup of the local report archive

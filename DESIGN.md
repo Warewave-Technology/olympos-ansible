@@ -375,6 +375,61 @@ managed by Ansible behind a flag, and with the flag set to blob Ansible also set
   and 7). Not tried on a real Azure: the real error text of a missing lifecycle policy, of a VNet linked to two
   zones, and of a custom role that is not known yet are assumptions in the fake az.
 
+## Restore runners (added later, Olympos v0.7)
+
+Olympos v0.7 runs restore tests on restore runners: a VM of their own with Docker, next to the server, that
+starts a throwaway PostgreSQL or ClickHouse server, has it restored and removes it (`docs/install-runner.md` in the
+Olympos repository). The owner, 2026-12-13: the playbook installs runners and also creates their Azure VMs.
+
+- **Inventory.** Runners are hosts of a second group, `olympos_runners`, in the server's inventory. The server
+  plays keep `hosts: olympos`; the runner play comes last in `site.yml` (tag `runner`), so a run upgrades the
+  server first and then each runner, the order the upgrade notes ask for. `--tags runner` runs only the runners
+  (the VM and facts plays are tagged `always`, so the server's address and facts are still there).
+- **The server a runner belongs to** is `olympos_runner_server` (default: the first host of `olympos`). From it come
+  the release (`olympos_version`, unless the runner host sets its own), the gateway (`olympos_gateway_url`), the
+  ingest endpoint for native ClickHouse restores (when the server has `olympos_ingest`), and the Olympos CA, read
+  over SSH from the server's database (`pki_ca`), never from the network. A server outside the inventory (the
+  tests' lab) is named by `olympos_runner_gateway` and `olympos_runner_ca` (the `--ca` value of the install
+  command) instead.
+- **The VM** (with `azure_vm_create`, per runner host): the `vm` role, as for the server, with three differences:
+  a data disk is required (`azure_vm_data_disk_size_gb`, LUN 0, SKU `azure_vm_data_disk_sku`), there is no DNS
+  wait, and the outbound check reaches Docker's repository and registry instead of PGDG. No managed identity: a
+  runner never touches Azure. Managed disks are encrypted at rest by Azure (platform keys); `azure_vm_encryption_at_host`
+  (default `false`, it needs the subscription feature `EncryptionAtHost`) adds encryption at host. An adopted
+  runner VM without a data disk at LUN 0, or without encryption at host when it is asked for, stops the run.
+  `vm.yml` runs for `olympos:olympos_runners` from `site.yml` and for `olympos` alone from `recover.yml`.
+- **Docker's data root** on XFS with `pquota`: the data disk (`olympos_runner_data_disk`, default
+  `/dev/disk/azure/scsi1/lun0`) is formatted only when it has no signature and no partition (`blkid -p`), reused
+  when it is XFS, and anything else stops the run: the playbook never erases a disk. It is mounted on
+  `/var/lib/docker` by UUID (`defaults,pquota,nofail`), and a drop-in makes `docker.service` require that mount, so
+  Docker never starts on the OS disk. A `/var/lib/docker` that already holds data on another filesystem stops the
+  run with the guide's steps (moving data is the owner's call).
+- **Docker**: `/etc/docker/daemon.json` gets `"userns-remap": "default"` and
+  `"features": {"containerd-snapshotter": false}` merged into what is there, before Docker is installed (its
+  package starts it); a change restarts Docker. Docker Engine comes from Docker's own repository, its key checked
+  against the published fingerprint, unless a `docker` command is already installed (then that one is kept). After
+  the setup the run checks what the runner checks: `docker info` names `userns` and the `overlay2` driver, and
+  `findmnt` shows XFS with `prjquota`.
+- **The package**: the release role verifies `olympos-runner_<version>-1_<arch>.deb` (or the `.rpm`) like the
+  server's (SHA-256 list and cosign); installed from the file, never downgraded. The playbook owns
+  `/etc/olympos-runner/runner.yaml` (`server`, and optional `serverName`, `limits`, `ingest`); `enroll` keeps a
+  `server` that is already set, so it never rewrites the file.
+- **Enrollment** needs the one-time install token of *Settings › Restore runners › Add runner*: an admin action in
+  Olympos, never done by the playbook (it writes nothing to Olympos). When `olympos-runner status` says
+  `enrolled: no`, the token comes from `olympos_runner_token` (vault or `-e`), or the run asks for it, per runner,
+  without echo; without a terminal it stops and says what to do. `enroll` runs as `olympos-runner` with the token on
+  standard input (`no_log`). An expired or damaged identity stops the run: re-adding a runner is the admin's
+  decision. Before enrolling, the runner VM must reach the gateway's port.
+- **The service** is enabled and started once enrolled, restarted when `runner.yaml` or the runner's `docker`
+  group changes, and the run waits until the runner logs `connected to olympos`.
+- **Not done**: approving images, a runner's `source_cidr` and caps (the API or the UI), revoking, wiping or
+  deleting a runner, the NSG (outbound 8443, 9444 for native ClickHouse, the registry; no inbound port).
+- **Tests**: filters (package names, the CA from `pki_ca`); fake-az cases for runner VMs (`tests/runner_vm_cases.json`:
+  created with the data disk and no DNS wait, adopted, refused without a data disk or without encryption at host);
+  the container e2e reads the CA from the server's database; `tests/run_runner_e2e.sh` installs a runner on a new
+  OrbStack machine with a loop device as its data disk and enrolls it in the Olympos e2e lab, checks it online
+  with a working quota, runs again (`changed=0`), and revokes and deletes it after.
+
 ## Approaches considered
 
 1. **`az` CLI from the control node, wrapped in Ansible tasks with explicit "exists?" checks (chosen).**

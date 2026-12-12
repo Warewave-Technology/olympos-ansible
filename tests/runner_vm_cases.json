@@ -1,0 +1,432 @@
+{
+  "_comment": [
+    "Cases for tests/run_azure_cases.sh --cases tests/runner_vm_cases.json: vm.yml (tests/vm_only.yml) for a",
+    "restore runner (tests/inventory/vm_runner_local.yml: a host of olympos_runners, ansible_connection: local) against the",
+    "fake az. The base is tests/vm_cases.json's, with a data disk and DNS answers that would stop a server: a runner has",
+    "no DNS wait. Expectations as in azure_cases.json."
+  ],
+  "playbook": "tests/vm_only.yml",
+  "inventory": "tests/inventory/vm_runner_local.yml",
+  "files": {
+    "id_ed25519.pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA0000000000000000000000000000000000000000000 owner\n"
+  },
+  "base_vars": {
+    "azure_subscription_id": "11111111-1111-4111-8111-111111111111",
+    "azure_tenant_id": "22222222-2222-4222-8222-222222222222",
+    "azure_resource_group": "rg-olympos",
+    "azure_location": "westeurope",
+    "azure_vm_name": "vm-olympos-runner-1",
+    "azure_vm_resource_group": "rg-vms",
+    "olympos_azure_vm": true,
+    "azure_vm_create": true,
+    "azure_vm_subnet_id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos",
+    "azure_vm_image": "resf:rockylinux-x86_64:9-base:latest",
+    "azure_vm_ssh_public_key_path": "@TMP@/id_ed25519.pub",
+    "ansible_user": "azureuser",
+    "olympos_dns_answers": {
+      "olympos.example.com": [
+        "10.9.9.9"
+      ]
+    },
+    "olympos_vm_outbound_urls": [],
+    "olympos_known_hosts_file": "@TMP@/known_hosts",
+    "olympos_user_known_hosts_file": "@TMP@/user_known_hosts",
+    "olympos_azure_retry_delay": 0,
+    "azure_vm_data_disk_size_gb": 128,
+    "olympos_runner_vm_outbound_urls": []
+  },
+  "base_state": {
+    "default_subscription": "11111111-1111-4111-8111-111111111111",
+    "subscriptions": {
+      "11111111-1111-4111-8111-111111111111": {
+        "name": "olympos-test",
+        "tenantId": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    "signed_in_user": {
+      "id": "99999999-0000-4000-8000-000000000009",
+      "userPrincipalName": "owner@example.com"
+    },
+    "resource_groups": {
+      "rg-net": {
+        "location": "westeurope"
+      }
+    },
+    "vnets": {
+      "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub": {
+        "location": "westeurope"
+      }
+    },
+    "subnets": {
+      "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos": {
+        "prefix": "10.20.0"
+      },
+      "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-other": {
+        "prefix": "10.30.0"
+      }
+    },
+    "images": {
+      "resf:rockylinux-x86_64:9-base:latest": {
+        "plan": {
+          "name": "9-base",
+          "product": "rockylinux-x86_64",
+          "publisher": "resf"
+        }
+      }
+    },
+    "accepted_terms": [
+      "resf:rockylinux-x86_64:9-base:latest"
+    ],
+    "vms": {}
+  },
+  "cases": [
+    {
+      "name": "runner-fresh",
+      "expect": {
+        "ok": true,
+        "checks": [
+          "runner_vm_created"
+        ],
+        "log": [
+          "vm create",
+          "vm run-command invoke"
+        ]
+      },
+      "then": [
+        {
+          "expect": {
+            "ok": true,
+            "no_writes": true,
+            "output": [
+              "changed=0"
+            ],
+            "checks": [
+              "runner_vm_created"
+            ]
+          }
+        },
+        {
+          "check_mode": true,
+          "expect": {
+            "ok": true,
+            "no_writes": true,
+            "output": [
+              "changed=0"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "runner-other-disk-sku",
+      "vars": {
+        "azure_vm_data_disk_sku": "StandardSSD_LRS",
+        "azure_vm_data_disk_size_gb": 512
+      },
+      "expect": {
+        "ok": true,
+        "checks": [
+          "runner_vm_created"
+        ]
+      }
+    },
+    {
+      "name": "runner-encryption-at-host",
+      "vars": {
+        "azure_vm_encryption_at_host": true
+      },
+      "expect": {
+        "ok": true,
+        "checks": [
+          "runner_vm_created"
+        ]
+      },
+      "then": [
+        {
+          "expect": {
+            "ok": true,
+            "no_writes": true,
+            "output": [
+              "changed=0"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "runner-encryption-not-registered",
+      "state": {
+        "encryption_at_host_registered": false
+      },
+      "vars": {
+        "azure_vm_encryption_at_host": true
+      },
+      "expect": {
+        "ok": false,
+        "output": [
+          "EncryptionAtHost"
+        ]
+      }
+    },
+    {
+      "name": "runner-no-data-disk",
+      "vars": {
+        "azure_vm_data_disk_size_gb": 0
+      },
+      "expect": {
+        "ok": false,
+        "no_writes": true,
+        "output": [
+          "set azure_vm_data_disk_size_gb"
+        ]
+      }
+    },
+    {
+      "name": "runner-no-public-url-needed",
+      "_comment": "a runner needs neither olympos_public_url nor olympos_gateway_url, and not olympos_azure_vm",
+      "vars": {
+        "olympos_azure_vm": false
+      },
+      "expect": {
+        "ok": true,
+        "checks": [
+          "runner_vm_created"
+        ]
+      }
+    },
+    {
+      "name": "runner-adopt-with-data-disk",
+      "state": {
+        "resource_groups": {
+          "rg-net": {
+            "location": "westeurope"
+          },
+          "rg-vms": {
+            "location": "westeurope"
+          }
+        },
+        "vms": {
+          "rg-vms/vm-olympos-runner-1": {
+            "userAssignedIdentities": [],
+            "location": "westeurope",
+            "powerState": "VM running",
+            "privateIp": "10.20.0.9",
+            "publicIp": "",
+            "subnetId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos",
+            "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx",
+            "dataDisks": [
+              {
+                "lun": 0,
+                "diskSizeGb": 256
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "ok": true,
+        "no_writes_except": [
+          "vm run-command invoke"
+        ],
+        "log_not": [
+          "vm create"
+        ],
+        "checks": [
+          "vm_adopted"
+        ]
+      },
+      "then": [
+        {
+          "expect": {
+            "ok": true,
+            "no_writes": true,
+            "output": [
+              "changed=0"
+            ],
+            "checks": [
+              "vm_adopted"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "runner-adopt-without-data-disk",
+      "state": {
+        "resource_groups": {
+          "rg-net": {
+            "location": "westeurope"
+          },
+          "rg-vms": {
+            "location": "westeurope"
+          }
+        },
+        "vms": {
+          "rg-vms/vm-olympos-runner-1": {
+            "userAssignedIdentities": [],
+            "location": "westeurope",
+            "powerState": "VM running",
+            "privateIp": "10.20.0.9",
+            "publicIp": "",
+            "subnetId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos",
+            "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx"
+          }
+        }
+      },
+      "expect": {
+        "ok": false,
+        "no_writes": true,
+        "output": [
+          "no data disk at LUN 0",
+          "az vm disk attach"
+        ]
+      }
+    },
+    {
+      "name": "runner-adopt-data-disk-other-lun",
+      "state": {
+        "resource_groups": {
+          "rg-net": {
+            "location": "westeurope"
+          },
+          "rg-vms": {
+            "location": "westeurope"
+          }
+        },
+        "vms": {
+          "rg-vms/vm-olympos-runner-1": {
+            "userAssignedIdentities": [],
+            "location": "westeurope",
+            "powerState": "VM running",
+            "privateIp": "10.20.0.9",
+            "publicIp": "",
+            "subnetId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos",
+            "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx",
+            "dataDisks": [
+              {
+                "lun": 1,
+                "diskSizeGb": 256
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "ok": false,
+        "no_writes": true,
+        "output": [
+          "no data disk at LUN 0"
+        ]
+      }
+    },
+    {
+      "name": "runner-adopt-without-encryption",
+      "state": {
+        "resource_groups": {
+          "rg-net": {
+            "location": "westeurope"
+          },
+          "rg-vms": {
+            "location": "westeurope"
+          }
+        },
+        "vms": {
+          "rg-vms/vm-olympos-runner-1": {
+            "userAssignedIdentities": [],
+            "location": "westeurope",
+            "powerState": "VM running",
+            "privateIp": "10.20.0.9",
+            "publicIp": "",
+            "subnetId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos",
+            "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx",
+            "dataDisks": [
+              {
+                "lun": 0,
+                "diskSizeGb": 256
+              }
+            ]
+          }
+        }
+      },
+      "vars": {
+        "azure_vm_encryption_at_host": true
+      },
+      "expect": {
+        "ok": false,
+        "no_writes": true,
+        "output": [
+          "has no encryption at host"
+        ]
+      }
+    },
+    {
+      "name": "runner-adopt-with-encryption",
+      "state": {
+        "resource_groups": {
+          "rg-net": {
+            "location": "westeurope"
+          },
+          "rg-vms": {
+            "location": "westeurope"
+          }
+        },
+        "vms": {
+          "rg-vms/vm-olympos-runner-1": {
+            "userAssignedIdentities": [],
+            "location": "westeurope",
+            "powerState": "VM running",
+            "privateIp": "10.20.0.9",
+            "publicIp": "",
+            "subnetId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-olympos",
+            "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHXzbAbbFY0HIWY9uY8QxZmWmc7UDJCbVCm6idDI/EOx",
+            "dataDisks": [
+              {
+                "lun": 0,
+                "diskSizeGb": 256
+              }
+            ],
+            "encryptionAtHost": true
+          }
+        }
+      },
+      "vars": {
+        "azure_vm_encryption_at_host": true
+      },
+      "expect": {
+        "ok": true,
+        "no_writes_except": [
+          "vm run-command invoke"
+        ],
+        "checks": [
+          "vm_adopted"
+        ]
+      }
+    },
+    {
+      "name": "runner-outbound-blocked",
+      "vars": {
+        "olympos_runner_vm_outbound_urls": [
+          "http://127.0.0.1:9/"
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "output": [
+          "http://127.0.0.1:9/",
+          "Docker and its images"
+        ]
+      }
+    },
+    {
+      "name": "runner-check-mode-missing-vm",
+      "check_mode": true,
+      "expect": {
+        "ok": false,
+        "no_writes": true,
+        "output": [
+          "a 128 GB data disk"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+---
+# runner.yaml belongs to the playbook. `enroll` writes `server` into it only when it is empty, so the file written
+# here before the enrollment stays as it is.
+- name: Write runner.yaml
+  ansible.builtin.template:
+    src: runner.yaml.j2
+    dest: "{{ olympos_runner_config }}"
+    owner: "{{ olympos_runner_user }}"
+    group: "{{ olympos_runner_user }}"
+    mode: "0640"
+  register: olympos_runner_yaml

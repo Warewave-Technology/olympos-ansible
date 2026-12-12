@@ -1,0 +1,185 @@
+---
+# Docker's data root (/var/lib/docker) on XFS mounted with pquota: the disk bound of every test (docs/install-runner.md
+# › The Docker data root on XFS with pquota). The data disk is formatted only when it holds nothing (no signature, no
+# partition); an XFS one is reused; anything else stops the run. The playbook never erases a disk and never moves
+# Docker's data.
+- name: Look at the data disk
+  ansible.builtin.stat:
+    path: "{{ olympos_runner_data_disk }}"
+    follow: true
+    get_checksum: false
+  register: olympos_runner_disk_stat
+
+- name: Stop when the data disk is not a block device
+  ansible.builtin.assert:
+    that: olympos_runner_disk_stat.stat.exists and olympos_runner_disk_stat.stat.isblk
+    fail_msg: >-
+      olympos_runner_data_disk ({{ olympos_runner_data_disk }}) is not a block device on {{ inventory_hostname }}. It is the
+      empty data disk for Docker's data root: on Azure the disk at LUN 0 is /dev/disk/azure/scsi1/lun0
+      (/dev/disk/azure/data/by-lun/0 on a size with NVMe disks); `lsblk` lists the disks.
+    quiet: true
+
+# /dev/disk/azure/... is a link; lsblk, blkid and findmnt get the device it names.
+- name: Resolve the data disk's device
+  ansible.builtin.command:
+    argv: [readlink, -f, "{{ olympos_runner_data_disk }}"]
+  register: olympos_runner_disk_dev
+  changed_when: false
+  check_mode: false
+
+- name: Read the partitions of the data disk
+  ansible.builtin.command:
+    argv: [lsblk, --noheadings, --paths, --output, NAME, "{{ olympos_runner_disk_dev.stdout | trim }}"]
+  register: olympos_runner_disk_lsblk
+  changed_when: false
+  check_mode: false
+
+# blkid -p reads the disk itself (no cache): exit 2 when it holds no signature.
+- name: Read the signature on the data disk
+  ansible.builtin.command:
+    argv: [blkid, -p, -o, export, "{{ olympos_runner_disk_dev.stdout | trim }}"]
+  register: olympos_runner_disk_blkid
+  changed_when: false
+  check_mode: false
+  failed_when: olympos_runner_disk_blkid.rc not in [0, 2]
+
+- name: Read where the data disk and Docker's data root are mounted
+  ansible.builtin.command:
+    argv: [findmnt, --noheadings, --output, "{{ item.output }}", "{{ item.what }}", "{{ item.arg }}"]
+  loop:
+    - {what: --source, arg: "{{ olympos_runner_disk_dev.stdout | trim }}", output: TARGET}
+    - {what: --mountpoint, arg: "{{ olympos_runner_docker_root }}", output: "SOURCE,FSTYPE,OPTIONS"}
+  register: olympos_runner_findmnt
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Record what the data disk holds
+  ansible.builtin.set_fact:
+    olympos_runner_disk_fstype: >-
+      {{ (olympos_runner_disk_blkid.stdout_lines | select('match', '^TYPE=') | first | default('TYPE=')).split('=', 1)[1] }}
+    olympos_runner_disk_parts: "{{ olympos_runner_disk_lsblk.stdout_lines | length - 1 }}"
+    olympos_runner_disk_mounted_at: "{{ olympos_runner_findmnt.results[0].stdout_lines }}"
+    olympos_runner_root_mounted: "{{ olympos_runner_findmnt.results[1].rc == 0 }}"
+
+- name: Stop when the data disk holds something else
+  ansible.builtin.assert:
+    that:
+      - olympos_runner_disk_parts | int == 0
+      - olympos_runner_disk_fstype in ['', 'xfs']
+    fail_msg: >-
+      The data disk {{ olympos_runner_data_disk }} of {{ inventory_hostname }} has
+      {{ (olympos_runner_disk_parts ~ ' partition(s)') if olympos_runner_disk_parts | int > 0 else
+         ('a ' ~ olympos_runner_disk_fstype ~ ' signature') }}. Docker's data root needs an empty disk (formatted XFS by the
+      playbook) or one that is XFS already. The playbook never erases a disk: point olympos_runner_data_disk at the
+      right disk, or wipe this one yourself (wipefs -a) if nothing on it is needed.
+    quiet: true
+
+- name: Stop when the data disk is mounted elsewhere
+  ansible.builtin.assert:
+    that: olympos_runner_disk_mounted_at | reject('equalto', olympos_runner_docker_root) | list | length == 0
+    fail_msg: >-
+      The data disk {{ olympos_runner_data_disk }} is mounted at {{ olympos_runner_disk_mounted_at | join(', ') }}, not
+      only at {{ olympos_runner_docker_root }}. Unmount it there (and remove its /etc/fstab line), then run again.
+    quiet: true
+
+- name: Stop when Docker's data root is mounted from another disk
+  ansible.builtin.assert:
+    that: not olympos_runner_root_mounted or olympos_runner_docker_root in olympos_runner_disk_mounted_at
+    fail_msg: >-
+      {{ olympos_runner_docker_root }} is mounted from another filesystem ({{ olympos_runner_findmnt.results[1].stdout | trim }}),
+      not from olympos_runner_data_disk ({{ olympos_runner_data_disk }}). Set olympos_runner_data_disk to that disk if it is
+      the data disk, or unmount it.
+    quiet: true
+
+# Data in an unmounted /var/lib/docker would be hidden by the mount: Docker installed and started on the OS disk.
+- name: Look for data in Docker's data root on the OS disk
+  ansible.builtin.find:
+    paths: "{{ olympos_runner_docker_root }}"
+    file_type: any
+    hidden: true
+  register: olympos_runner_root_files
+  when: not olympos_runner_root_mounted
+
+- name: Stop when Docker already keeps data on the OS disk
+  ansible.builtin.assert:
+    that: olympos_runner_root_files.matched | default(0) == 0
+    fail_msg: >-
+      {{ olympos_runner_docker_root }} on {{ inventory_hostname }} already holds Docker's data on the OS disk. Move it
+      aside first, as docs/install-runner.md says: sudo systemctl stop docker docker.socket, then
+      sudo mv {{ olympos_runner_docker_root }} {{ olympos_runner_docker_root }}.old, then run the playbook again (on a
+      runner VM nothing needs to be copied back; remove the .old directory once Docker works).
+    quiet: true
+  when: not olympos_runner_root_mounted
+
+- name: Install the XFS tools
+  ansible.builtin.package:
+    name: xfsprogs
+    state: present
+
+- name: Format the empty data disk with XFS
+  ansible.builtin.command:
+    argv: [mkfs.xfs, -q, "{{ olympos_runner_disk_dev.stdout | trim }}"]
+  changed_when: true
+  when: olympos_runner_disk_fstype == ''
+
+- name: Read the UUID of the data disk
+  ansible.builtin.command:
+    argv: [blkid, -p, -s, UUID, -o, value, "{{ olympos_runner_disk_dev.stdout | trim }}"]
+  register: olympos_runner_disk_uuid
+  changed_when: false
+  check_mode: false
+  failed_when: olympos_runner_disk_uuid.rc != 0 and not ansible_check_mode
+
+# nofail: a missing disk does not stop the VM from booting; the drop-in below keeps Docker from starting without it.
+- name: Mount the data disk on Docker's data root with project quotas
+  ansible.posix.mount:
+    path: "{{ olympos_runner_docker_root }}"
+    src: UUID={{ olympos_runner_disk_uuid.stdout | trim }}
+    fstype: xfs
+    opts: defaults,pquota,nofail
+    state: mounted
+  when: olympos_runner_disk_uuid.stdout | trim | length > 0
+
+- name: Create the directory of Docker's drop-ins
+  ansible.builtin.file:
+    path: /etc/systemd/system/docker.service.d
+    state: directory
+    mode: "0755"
+
+- name: Make Docker require its data root's mount
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/docker.service.d/olympos-runner.conf
+    content: |
+      # olympos-ansible (roles/runner): Docker's data root is the runner's XFS data disk; never start on the OS disk.
+      [Unit]
+      RequiresMountsFor={{ olympos_runner_docker_root }}
+    mode: "0644"
+  register: olympos_runner_docker_dropin
+
+- name: Reload systemd after the drop-in changed
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: olympos_runner_docker_dropin is changed  # noqa: no-handler
+
+- name: Read the mount of Docker's data root
+  ansible.builtin.command:
+    argv: [findmnt, --noheadings, --output, "FSTYPE,OPTIONS", --mountpoint, "{{ olympos_runner_docker_root }}"]
+  register: olympos_runner_root_mount
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+# An XFS filesystem mounted earlier without pquota keeps it off until it is mounted again (a remount does not turn it on).
+- name: Stop unless Docker's data root is XFS with project quotas
+  ansible.builtin.assert:
+    that:
+      - olympos_runner_root_mount.rc == 0
+      - olympos_runner_root_mount.stdout.split()[0] == 'xfs'
+      - "'prjquota' in olympos_runner_root_mount.stdout"
+    fail_msg: >-
+      {{ olympos_runner_docker_root }} is not XFS with project quotas ({{ olympos_runner_root_mount.stdout | trim or 'not mounted' }}).
+      Without them the runner refuses to start a test server (docker_no_quota). If it was mounted before without
+      pquota: stop Docker, umount {{ olympos_runner_docker_root }}, then run the playbook again.
+    quiet: true
+  when: not ansible_check_mode

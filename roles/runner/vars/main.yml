@@ -1,0 +1,26 @@
+---
+# Fixed names and paths of a restore runner (docs/install-runner.md of the Olympos repository). Not inventory variables.
+olympos_runner_service: olympos-runner
+olympos_runner_user: olympos-runner
+olympos_runner_config: /etc/olympos-runner/runner.yaml
+olympos_runner_identity: /var/lib/olympos-runner/identity/identity.pem
+olympos_runner_package_dir: /var/tmp
+olympos_runner_docker_root: /var/lib/docker
+# What the runner refuses to start a server without: user namespace remapping, and the overlay2 graph driver, which
+# the containerd image store (on by default in new Docker installs) replaces.
+olympos_runner_docker_daemon_required:
+  userns-remap: default
+  features:
+    containerd-snapshotter: false
+# Docker's package signing keys, as its install guides for Ubuntu/Debian and for RHEL print them: one for the apt
+# repositories, another for the rpm ones.
+olympos_runner_docker_key_fingerprint: >-
+  {{ '9DC858229FC7DD38854AE2D88D81803C0EBFCD88' if olympos_vm_family == 'debian' else '060A61C51B558A7F742B77AAC52FEB6B621E9F35' }}
+olympos_runner_docker_packages: [docker-ce, docker-ce-cli, containerd.io]
+olympos_runner_docker_repo: >-
+  https://download.docker.com/linux/{{ ansible_facts['distribution'] | lower if olympos_vm_family == 'debian' else 'rhel' }}
+olympos_runner_docker_key: "{{ '/etc/apt/keyrings/docker.asc' if olympos_vm_family == 'debian' else '/etc/pki/rpm-gpg/docker-ce.asc' }}"
+# The server this runner belongs to, as seen through its inventory variables ({} when it is outside the inventory).
+olympos_runner_server_vars: "{{ hostvars[olympos_runner_server] if olympos_runner_server | length > 0 else {} }}"
+olympos_runner_server_ingest: "{{ olympos_runner_server_vars.olympos_ingest | default(false) | bool }}"
+olympos_runner_server_ingest_url: "{{ olympos_runner_server_vars.olympos_ingest_url | default('') }}"

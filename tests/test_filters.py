@@ -62,6 +62,44 @@ class PackageNameTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.f("v0.1.0", "debian", "x86_64")
 
+    def test_runner_deb_and_rpm(self):
+        # The release publishes the runner's packages next to the server's, named the same way.
+        self.assertEqual(self.f("v0.7.0", "debian", "amd64", "olympos-runner"), "olympos-runner_0.7.0-1_amd64.deb")
+        self.assertEqual(self.f("v0.7.0-rc.2", "redhat", "arm64", "olympos-runner"),
+                         "olympos-runner-0.7.0.rc.2-1.aarch64.rpm")
+
+    def test_unknown_package_raises(self):
+        with self.assertRaises(ValueError):
+            self.f("v0.7.0", "debian", "amd64", "olympos-agent")
+
+
+class CaFromDerTest(unittest.TestCase):
+    def setUp(self):
+        self.f = _load().olympos_ca_from_der
+
+    def test_pem_of_the_der_in_base64(self):
+        import base64
+        der = bytes(range(256)) * 3
+        # encode(cert_der, 'base64') as psql prints it: wrapped at 76 characters.
+        b64 = base64.b64encode(der).decode()
+        psql = "\n".join(b64[i:i + 76] for i in range(0, len(b64), 76))
+        pem = base64.b64decode(self.f(psql)).decode()
+        lines = pem.splitlines()
+        self.assertEqual(lines[0], "-----BEGIN CERTIFICATE-----")
+        self.assertEqual(lines[-1], "-----END CERTIFICATE-----")
+        self.assertTrue(all(len(ln) <= 64 for ln in lines[1:-1]))
+        self.assertEqual(base64.b64decode("".join(lines[1:-1])), der)
+        self.assertTrue(pem.endswith("\n"))
+
+    def test_empty_raises(self):
+        for bad in ("", "  \n", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.f(bad)
+
+    def test_not_base64_raises(self):
+        with self.assertRaises(ValueError):
+            self.f("not base64!")
+
 
 class PgMajorTest(unittest.TestCase):
     def setUp(self):

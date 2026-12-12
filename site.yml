@@ -1,7 +1,10 @@
 ---
-# Play 0: with azure_vm_create, create or adopt the Azure VM and point the host at its private IP.
-- name: Create or adopt the Azure VM
+# Play 0: with azure_vm_create, create or adopt the Azure VMs (the server's and the restore runners') and point each
+# host at its private IP.
+- name: Create or adopt the Azure VMs
   ansible.builtin.import_playbook: vm.yml
+  vars:
+    olympos_vm_hosts: olympos:olympos_runners
 
 # Play 1: the VM, read-only. Only facts are collected; nothing is changed.
 - name: Inspect the VM
@@ -27,3 +30,22 @@
   roles:
     - role: server
       tags: [server]
+
+# Play 4: the restore runners (DESIGN.md › Restore runners), after the server, so an upgrade reaches the server first.
+# The package is verified on the control node like the server's (release role, delegated to localhost); the runner
+# role then sets up Docker on its data disk, installs the package and enrolls it with the install token from the UI.
+# `--tags runner` runs only this play (and the always-tagged VM and facts plays, which it needs).
+- name: Install the restore runners
+  hosts: olympos_runners
+  become: true
+  tags: [runner]
+  pre_tasks:
+    - name: Inspect the runner VM
+      ansible.builtin.include_role:
+        name: runner
+        tasks_from: facts.yml
+  roles:
+    - role: release
+      vars:
+        olympos_release_package: olympos-runner
+    - role: runner

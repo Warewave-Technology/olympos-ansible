@@ -24,12 +24,13 @@ VMs (vm.yml): "vnets" maps a VNet resource ID to {"location"}, "subnets" a subne
 "10.20.0"} (its VNet is the ID without "/subnets/<name>"); IDs are matched case-insensitively, as ARM does.
 "images" maps a marketplace URN to {"plan": null | {name, product, publisher}}, "accepted_terms" lists the URNs
 whose terms the owner accepted. A VM in "vms" ("<group>/<name>") may carry "location", "powerState",
-"privateIp", "publicIp", "subnetId", "hostKey", plus "nicCount" (more than one NIC), "secondaryIp" (a second IP
+"privateIp", "publicIp", "subnetId", "hostKey", "dataDisks" ([{"lun", "diskSizeGb"}]), "encryptionAtHost", plus "nicCount" (more than one NIC), "secondaryIp" (a second IP
 configuration, listed before the primary one, as ARM does not promise an order) and "hostKeyDelay" (that many run
 commands answer before the VM has its host key); the ones `vm create` makes have the first six, plus "create"
 (the options it got). `vm create` refuses an existing VM (the real one would redeploy it) and refuses to leave out
 `--public-ip-address ""` or `--nsg ""`. `vm run-command invoke` sets "runCommandExtension" on the VM (the real
-one installs the RunCommandLinux extension at its first call).
+one installs the RunCommandLinux extension at its first call). "encryption_at_host_registered": false answers
+`--encryption-at-host true` as a subscription without that feature does.
 
 Report storage (roles/azure/tasks/report_storage*.yml), all through ARM: an account in "storage_accounts" with
 "resourceGroup" is one `az storage account create` made or a case put there, with "props" (the account settings
@@ -657,7 +658,9 @@ def c_vm_show(state, opts, argv, sub):
     return {"id": vm_id(sub, rg, name), "name": name, "resourceGroup": rg,
             "location": vm.get("location", "westeurope"), "powerState": vm.get("powerState", "VM running"),
             "privateIps": ",".join(ips), "publicIps": vm.get("publicIp", ""),
-            "networkProfile": {"networkInterfaces": nics}}
+            "networkProfile": {"networkInterfaces": nics},
+            "storageProfile": {"dataDisks": vm.get("dataDisks", [])},
+            "securityProfile": {"encryptionAtHost": True} if vm.get("encryptionAtHost") else None}
 
 
 def c_nic_show(state, opts, argv, sub):
@@ -750,9 +753,25 @@ def c_vm_create(state, opts, argv, sub):
     ip = one(opts, "--private-ip-address", required=False)
     if ip is None:
         ip = next("{}.{}".format(prefix, n) for n in range(4, 255) if "{}.{}".format(prefix, n) not in used)
+    # One SKU for every disk, or "os=<sku>" and "<lun>=<sku>" per disk (az vm create --storage-sku).
+    skus = opts.get("--storage-sku") or []
+    data_sizes = opts.get("--data-disk-sizes-gb") or []
+    if len(skus) > 1 or any("=" in k for k in skus):
+        per_disk = dict(k.split("=", 1) for k in skus)
+        if set(per_disk) != {"os"} | {str(n) for n in range(len(data_sizes))}:
+            raise AzError("fake az: --storage-sku names {} but the VM has the OS disk and {} data disk(s)"
+                          .format(sorted(per_disk), len(data_sizes)), 2)
+    encryption = one(opts, "--encryption-at-host", required=False)
+    if encryption not in (None, "true"):
+        raise AzError("fake az: vm.yml passes --encryption-at-host true or nothing", 2)
+    if encryption and not state.get("encryption_at_host_registered", True):
+        raise AzError("(InvalidParameter) The property 'securityProfile.encryptionAtHost' is not valid because the "
+                      "'Microsoft.Compute/EncryptionAtHost' feature is not enabled for this subscription.", 1)
     state.setdefault("vms", {})[rg + "/" + name] = {
         "userAssignedIdentities": [], "location": loc, "powerState": "VM running", "privateIp": ip, "publicIp": "",
         "subnetId": subnet_key,
+        "dataDisks": [{"lun": n, "diskSizeGb": int(size)} for n, size in enumerate(data_sizes)],
+        "encryptionAtHost": encryption == "true",
         "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA" + hashlib.sha256((rg + name).encode()).hexdigest()[:42],
         "create": {k: v for k, v in opts.items() if k not in GLOBAL_OPTS}}
     return {"id": vm_id(sub, rg, name), "location": loc, "powerState": "VM running", "privateIpAddress": ip,
@@ -1413,7 +1432,7 @@ COMMANDS = {
                                      "--public-ip-address", "--nsg", "--admin-username", "--authentication-type",
                                      "--ssh-key-values", "--os-disk-size-gb", "--storage-sku", "--security-type",
                                      "--zone", "--private-ip-address", "--tags", "--plan-name", "--plan-product",
-                                     "--plan-publisher"}),
+                                     "--plan-publisher", "--data-disk-sizes-gb", "--encryption-at-host"}),
     ("vm", "run-command", "invoke"): (c_run_command, {"--resource-group", "--name", "--command-id", "--scripts"}),
     ("vm", "image", "show"): (c_image_show, {"--urn", "--location"}),
     ("vm", "image", "terms", "show"): (c_image_terms_show, {"--urn"}),

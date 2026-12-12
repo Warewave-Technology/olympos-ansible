@@ -1,0 +1,120 @@
+---
+# The enrollment (docs/install-runner.md › Install the package and enroll): once, with the one-time install token an
+# admin gets from Settings › Restore runners › Add runner. The token goes to `enroll` on standard input, never on a
+# command line, and no task that sees it is logged. The CA pins the first contact: it comes from the server's
+# database over SSH (ca.yml) or from olympos_runner_ca, never from the network.
+- name: Read whether the runner is enrolled
+  ansible.builtin.command:
+    argv: [olympos-runner, status, -config, "{{ olympos_runner_config }}"]
+  become: true
+  become_user: "{{ olympos_runner_user }}"
+  register: olympos_runner_status
+  changed_when: false
+  check_mode: false
+  failed_when: >-
+    olympos_runner_status.rc != 0 and olympos_runner_status.stdout is not search('(?m)^enrolled: no$')
+    and olympos_runner_status.stdout is not search('(?m)^re-enroll:')
+  when: not ansible_check_mode or olympos_runner_installed_version | length > 0
+
+- name: Record whether the runner needs its install token
+  ansible.builtin.set_fact:
+    olympos_runner_needs_token: "{{ olympos_runner_status.stdout | default('') is search('(?m)^enrolled: no$') }}"
+
+# Facts, so that the prompt below (one task for all hosts) sees them in hostvars, which hold no role defaults.
+- name: Record whether to ask for the token
+  ansible.builtin.set_fact:
+    olympos_runner_ask_token: "{{ olympos_runner_needs_token and olympos_runner_token | length == 0 }}"
+    olympos_runner_ask_name: "{{ olympos_runner_name }}"
+
+# A runner offline for longer than its certificate lives, or whose identity file broke, is added again by an admin:
+# the old one is revoked and deleted in Olympos first, which the playbook does not decide.
+- name: Stop when the runner must be added again
+  ansible.builtin.fail:
+    msg: >-
+      olympos-runner on {{ inventory_hostname }} says: {{ olympos_runner_status.stdout_lines | select('match', '^re-enroll:')
+      | join(' ') }}. Only enrolling again helps: in Settings › Restore runners revoke and delete {{ olympos_runner_name }},
+      add it again, remove the old identity on the VM (sudo rm {{ olympos_runner_identity }}), then run the playbook
+      again with the new install token.
+  when: olympos_runner_status.stdout | default('') is search('(?m)^re-enroll:')
+
+# One prompt per runner that needs its token (pause runs once for all hosts, so the loop names each host).
+# Without a terminal the prompt does not wait, gets nothing, and the run stops below.
+- name: Ask for the install tokens
+  ansible.builtin.pause:
+    prompt: |-
+      Restore runner {{ item }} is not enrolled. In Olympos, Settings › Restore runners › Add runner, name it
+      {{ hostvars[item].olympos_runner_ask_name }} and paste the token of the install command here (olyr_..., not echoed)
+    echo: false
+  loop: >-
+    {{ ansible_play_hosts | map('extract', hostvars) | selectattr('olympos_runner_ask_token', 'defined')
+       | selectattr('olympos_runner_ask_token') | map(attribute='inventory_hostname') | list }}
+  register: olympos_runner_token_prompts
+  run_once: true
+  no_log: true
+
+- name: Take the install token
+  ansible.builtin.set_fact:
+    olympos_runner_token_effective: >-
+      {{ olympos_runner_token or (olympos_runner_token_prompts.results | default([])
+         | selectattr('item', 'equalto', inventory_hostname) | map(attribute='user_input') | first | default('')) | trim }}
+  when: olympos_runner_needs_token | bool
+  no_log: true
+
+- name: Stop when there is no install token
+  ansible.builtin.assert:
+    that: olympos_runner_token_effective is match('^olyr_[A-Za-z0-9_-]+$')
+    fail_msg: >-
+      Restore runner {{ inventory_hostname }} is not enrolled and got no install token (olyr_...). In Olympos, Settings ›
+      Restore runners › Add runner (as an admin of scope all), name it {{ olympos_runner_name }} and copy the token at the
+      end of the install command. Then run again in a terminal and paste it when asked, or pass it as
+      olympos_runner_token (ansible-vault, or -e; it works once and expires in an hour).
+    quiet: true
+  when: olympos_runner_needs_token | bool
+
+- name: Reach the gateway from the runner VM
+  ansible.builtin.wait_for:
+    host: "{{ olympos_runner_gateway_effective | regex_replace(':[0-9]+$', '') }}"
+    port: "{{ olympos_runner_gateway_effective | regex_replace('^.*:', '') | int }}"
+    timeout: 15
+  register: olympos_runner_gateway_reach
+  failed_when: false
+  when: olympos_runner_needs_token | bool
+
+- name: Stop when the runner VM cannot reach the gateway
+  ansible.builtin.fail:
+    msg: >-
+      Restore runner {{ inventory_hostname }} cannot reach the gateway {{ olympos_runner_gateway_effective }}
+      ({{ olympos_runner_gateway_reach.msg | default('') }}). The runner only dials out: allow outbound TCP to that port in
+      the runner subnet's NSG, and check that the VM resolves the name.
+  when: olympos_runner_needs_token | bool and olympos_runner_gateway_reach.failed | default(false)
+
+- name: Read the Olympos CA from the server's database
+  ansible.builtin.import_tasks: ca.yml
+  when: olympos_runner_needs_token | bool
+
+- name: Enroll the runner
+  ansible.builtin.command:
+    argv: [olympos-runner, enroll, -config, "{{ olympos_runner_config }}", --server, "{{ olympos_runner_gateway_effective }}",
+           --ca, "{{ olympos_runner_ca_effective }}"]
+    stdin: "{{ olympos_runner_token_effective }}"
+  become: true
+  become_user: "{{ olympos_runner_user }}"
+  register: olympos_runner_enroll
+  changed_when: olympos_runner_enroll.rc == 0
+  failed_when: false
+  no_log: true
+  when: olympos_runner_needs_token | bool
+
+# enroll prints the runner's ID or why the server refused; neither holds the token.
+- name: Stop when the enrollment failed
+  ansible.builtin.fail:
+    msg: >-
+      olympos-runner enroll on {{ inventory_hostname }} failed: {{ (olympos_runner_enroll.stderr | default('')
+      | regex_replace('olyr_[A-Za-z0-9_-]+', 'olyr_***') | trim) or 'exit code ' ~ olympos_runner_enroll.rc }}.
+      An install token works once and expires in an hour: use New install command on the pending runner for another.
+  when: olympos_runner_needs_token | bool and olympos_runner_enroll.rc | default(0) != 0
+
+- name: Show the enrollment
+  ansible.builtin.debug:
+    msg: "{{ olympos_runner_enroll.stdout_lines | first | default('') }}"
+  when: olympos_runner_needs_token | bool

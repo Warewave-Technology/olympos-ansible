@@ -1,0 +1,33 @@
+---
+# The Olympos CA (pki_ca, one row) as the --ca value of the install command, read on the server over SSH: an
+# authenticated channel, unlike the gateway's own answer. olympos_runner_ca (the --ca value of the install command)
+# replaces it for a server outside this inventory or with an external database.
+- name: Read the CA certificate from the server's database
+  ansible.builtin.command:
+    argv: [psql, -d, olympos, -Atc, "select encode(cert_der, 'base64') from pki_ca where id = 1"]
+    chdir: /
+  # Ansible works out delegate_to before `when`: a runner without a server names itself, and the task is skipped.
+  delegate_to: "{{ olympos_runner_server or inventory_hostname }}"
+  become: true
+  become_user: postgres
+  register: olympos_runner_ca_query
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  when: olympos_runner_ca | length == 0 and olympos_runner_server | length > 0
+
+- name: Stop when the CA could not be read
+  ansible.builtin.assert:
+    that:
+      - olympos_runner_ca | length > 0 or olympos_runner_server | length > 0
+      - olympos_runner_ca | length > 0 or (olympos_runner_ca_query.rc | default(1) == 0 and olympos_runner_ca_query.stdout | trim | length > 0)
+    fail_msg: >-
+      Could not read the Olympos CA from {{ olympos_runner_server or 'the server (olympos_runner_server is empty)' }}
+      ({{ (olympos_runner_ca_query.stderr | default('') | trim) or 'no row in pki_ca: the server creates its CA when it
+      starts' }}). Set olympos_runner_ca to the --ca value of the install command instead.
+    quiet: true
+
+- name: Record the CA for the enrollment
+  ansible.builtin.set_fact:
+    olympos_runner_ca_effective: >-
+      {{ olympos_runner_ca | trim if olympos_runner_ca | length > 0 else olympos_runner_ca_query.stdout | olympos_ca_from_der }}

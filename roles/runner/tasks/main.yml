@@ -1,0 +1,37 @@
+---
+# A restore runner on its own VM (DESIGN.md › Restore runners; docs/install-runner.md of the Olympos repository):
+# Docker's data root on the data disk (XFS, pquota), Docker with userns-remap, the verified package, runner.yaml, the
+# enrollment with the install token, the service. facts.yml ran first (site.yml play 4, pre_tasks), then the release
+# role verified the package on the control node.
+- name: Work out the requested and the installed version
+  ansible.builtin.set_fact:
+    olympos_runner_target_semver: "{{ olympos_version | regex_replace('^v', '') }}"
+    olympos_runner_installed_semver: "{{ olympos_runner_installed_version | regex_replace('-[^-]*$', '') | regex_replace('~', '-') }}"
+
+- name: Stop on a downgrade
+  ansible.builtin.assert:
+    that: >-
+      olympos_runner_installed_version | length == 0
+      or olympos_runner_installed_semver is version(olympos_runner_target_semver, '<=', version_type='semver')
+    fail_msg: >-
+      installed olympos-runner {{ olympos_runner_installed_version }} is newer than {{ olympos_version }}: downgrades are
+      not supported
+    quiet: true
+
+- name: Docker's data root on the data disk
+  ansible.builtin.import_tasks: disk.yml
+
+- name: Docker
+  ansible.builtin.import_tasks: docker.yml
+
+- name: The package
+  ansible.builtin.import_tasks: package.yml
+
+- name: The runner's configuration
+  ansible.builtin.import_tasks: config.yml
+
+- name: Enrollment
+  ansible.builtin.import_tasks: enroll.yml
+
+- name: The service
+  ansible.builtin.import_tasks: service.yml

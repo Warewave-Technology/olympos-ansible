@@ -1,0 +1,37 @@
+---
+# A restore runner (DESIGN.md › Restore runners): a host of the group olympos_runners.
+
+# The inventory host of the Olympos server this runner belongs to. Its olympos_version, olympos_gateway_url,
+# ingest settings and its database (for the Olympos CA) are used. Leave it empty for a server outside this
+# inventory and set olympos_version, olympos_runner_gateway and olympos_runner_ca on the runner instead.
+olympos_runner_server: "{{ groups.get('olympos', []) | first | default('') }}"
+# host:port of the gateway (runner.yaml server; default the server's olympos_gateway_url).
+olympos_runner_gateway: ""
+# The name the gateway's certificate is checked against (runner.yaml serverName; default the host of the gateway).
+olympos_runner_server_name: ""
+# The Olympos CA, base64 of its PEM: the --ca value of the install command. Default: read from the server's
+# database. Only needed to enroll.
+olympos_runner_ca: ""
+# The one-time install token of Settings › Restore runners › Add runner (olyr_...). Only needed to enroll; without it
+# the run asks for it. Keep it out of the inventory, or vault it: it works once and expires in an hour.
+olympos_runner_token: ""
+# The name the runner has in Settings › Restore runners, shown when the run asks for its token.
+olympos_runner_name: "{{ inventory_hostname }}"
+
+# The empty data disk for Docker's data root (formatted XFS with pquota when it has no signature yet). On Azure the
+# data disk at LUN 0; on a VM size with NVMe disks /dev/disk/azure/data/by-lun/0.
+olympos_runner_data_disk: /dev/disk/azure/scsi1/lun0
+
+# runner.yaml limits.share and limits.rootfsBytes; empty keeps the runner's defaults (0.75 and 2 GiB).
+olympos_runner_limits_share: ""
+olympos_runner_limits_rootfs_bytes: ""
+# runner.yaml ingest, where a restored native ClickHouse reaches the ingest endpoint. Default: the server's endpoint
+# when it has olympos_ingest; a host name, not an IP address.
+olympos_runner_ingest_host: ""
+olympos_runner_ingest_port: 0
+
+# Merged into /etc/docker/daemon.json, under the two keys the runner needs (vars/main.yml).
+olympos_runner_docker_daemon: {}
+
+# How long to wait for the runner to connect after it (re)started: retries x 5 s.
+olympos_runner_connect_retries: 24

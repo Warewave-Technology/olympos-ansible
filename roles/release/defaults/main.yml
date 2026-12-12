@@ -1,4 +1,8 @@
 ---
+# The package to verify: olympos-server (site.yml's server play) or olympos-runner (its runner play), from the
+# same release.
+olympos_release_package: olympos-server
+
 # Per-version download and verification cache on the control node.
 olympos_cache_dir: "{{ playbook_dir }}/.cache"
 

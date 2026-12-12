@@ -1,0 +1,44 @@
+---
+# Started only once enrolled (the runner exits otherwise). A changed runner.yaml or docker group needs a restart;
+# then the run waits until the runner logs its connection (JSON lines, msg "connected to olympos").
+- name: Note the time before the service starts
+  ansible.builtin.command: date +%s
+  register: olympos_runner_started_at
+  changed_when: false
+  check_mode: false
+
+- name: Start the runner and start it at boot
+  ansible.builtin.systemd_service:
+    name: "{{ olympos_runner_service }}"
+    enabled: true
+    state: started
+  register: olympos_runner_started
+
+- name: Restart the runner for its new settings
+  ansible.builtin.systemd_service:
+    name: "{{ olympos_runner_service }}"
+    state: restarted
+  register: olympos_runner_restarted
+  when: >-
+    olympos_runner_started is not changed
+    and (olympos_runner_yaml is changed or olympos_runner_docker_group is changed or olympos_runner_enroll is changed)
+
+- name: Wait until the runner is connected to Olympos
+  ansible.builtin.command:
+    argv: [journalctl, --unit, "{{ olympos_runner_service }}", --output, cat, --no-pager, --since, "@{{ olympos_runner_started_at.stdout | trim }}"]
+  register: olympos_runner_journal
+  changed_when: false
+  check_mode: false
+  retries: "{{ olympos_runner_connect_retries }}"
+  delay: 5
+  until: olympos_runner_journal.stdout is search('connected to olympos')
+  failed_when: false
+  when: olympos_runner_started is changed or olympos_runner_restarted is changed
+
+- name: Stop when the runner did not connect
+  ansible.builtin.fail:
+    msg: >-
+      olympos-runner on {{ inventory_hostname }} did not log "connected to olympos" within
+      {{ olympos_runner_connect_retries * 5 }} s. Its last lines: {{ olympos_runner_journal.stdout_lines[-5:] | join(' | ') }}
+      (journalctl -u {{ olympos_runner_service }} on the VM).
+  when: olympos_runner_journal is not skipped and olympos_runner_journal.stdout is not search('connected to olympos')

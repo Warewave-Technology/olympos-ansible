@@ -3,3 +3,7 @@
 olympos_vm_image_is_urn: "{{ azure_vm_image is match('^[^:/]+:[^:/]+:[^:/]+:[^:/]+$') }}"
 # Region names compared without case and spaces: "West Europe" is westeurope to ARM.
 olympos_vm_location: "{{ azure_location | lower | replace(' ', '') }}"
+# A restore runner's VM (a host of the group olympos_runners, DESIGN.md › Restore runners): a data disk, no DNS wait,
+# no managed identity, and Docker's repository and registry instead of PGDG for the outbound check.
+olympos_vm_is_runner: "{{ inventory_hostname in groups.get('olympos_runners', []) }}"
+olympos_vm_has_data_disk: "{{ azure_vm_data_disk_size_gb | int > 0 }}"

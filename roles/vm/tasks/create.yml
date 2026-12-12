@@ -1,6 +1,7 @@
 ---
 # A new VM, only when none exists by that name. --public-ip-address "" and --nsg "" stop az vm create from adding
-# its defaults (a public IP and an NSG with SSH open); the VM gets no identity here (play 2 assigns it).
+# its defaults (a public IP and an NSG with SSH open); the VM gets no identity here (play 2 assigns it to the server;
+# a restore runner gets none). With a data disk, --storage-sku names the SKU per disk (os, and LUN 0).
 # az vm create on an existing VM would redeploy it, so it never runs then.
 - name: Look up the resource group of the VM
   ansible.builtin.command:
@@ -26,8 +27,11 @@
           '--subnet', azure_vm_subnet_id, '--public-ip-address', '', '--nsg', '',
           '--admin-username', ansible_user, '--authentication-type', 'ssh',
           '--ssh-key-values', azure_vm_ssh_public_key_path | expanduser,
-          '--os-disk-size-gb', azure_vm_os_disk_size_gb | string, '--storage-sku', azure_vm_os_disk_sku,
-          '--security-type', azure_vm_security_type]
+          '--os-disk-size-gb', azure_vm_os_disk_size_gb | string, '--security-type', azure_vm_security_type]
+         + (['--storage-sku', 'os=' ~ azure_vm_os_disk_sku, '0=' ~ azure_vm_data_disk_sku,
+             '--data-disk-sizes-gb', azure_vm_data_disk_size_gb | string]
+            if olympos_vm_has_data_disk | bool else ['--storage-sku', azure_vm_os_disk_sku])
+         + (['--encryption-at-host', 'true'] if azure_vm_encryption_at_host | bool else [])
          + (['--zone', azure_vm_zone | string] if azure_vm_zone | string | length > 0 else [])
          + (['--private-ip-address', azure_vm_private_ip] if azure_vm_private_ip | length > 0 else [])
          + ((['--tags'] + azure_vm_tags | dict2items | map(attribute='key') | zip(azure_vm_tags | dict2items

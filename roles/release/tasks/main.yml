@@ -24,13 +24,13 @@
           - olympos_vm_arch is defined
           - olympos_vm_family is defined
         fail_msg: >-
-          olympos_vm_arch and olympos_vm_family are set by the first play of site.yml; run the whole
-          playbook instead of the release role alone.
+          olympos_vm_arch and olympos_vm_family are set by the facts play of site.yml (for a runner, by the
+          runner play's first tasks); run the whole playbook instead of the release role alone.
         quiet: true
 
     - name: Work out the package name and the cache directory
       ansible.builtin.set_fact:
-        olympos_package_name: "{{ olympos_version | olympos_package_name(olympos_vm_family, olympos_vm_arch) }}"
+        olympos_package_name: "{{ olympos_version | olympos_package_name(olympos_vm_family, olympos_vm_arch, olympos_release_package) }}"
         olympos_release_dir: "{{ (olympos_cache_dir ~ '/' ~ olympos_version) | realpath }}"
         olympos_release_url: "{{ olympos_release_base_url }}/{{ olympos_version }}"
         olympos_sums_name: "SHA256SUMS-{{ olympos_vm_arch }}"

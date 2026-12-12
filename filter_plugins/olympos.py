@@ -1,8 +1,10 @@
-"""Filters that turn a release tag into the asset names the Olympos release workflow publishes, and that pick
+"""Filters that turn a release tag into the asset names the Olympos release workflow publishes, the CA of the
+server's database into a runner's --ca value, and that pick
 the olympos-self backup recover.yml restores, a resolver for the DNS wait of vm.yml, a short form of an az
 error, and the lifecycle policy of the report storage account."""
 from __future__ import annotations
 
+import base64
 import json
 import re
 import socket
@@ -18,16 +20,34 @@ def olympos_asset_version(tag):
     return tag[1:].replace("-", ".")
 
 
-def olympos_package_name(tag, family, arch):
-    """Package file name for a tag, OS family (debian|redhat) and asset arch (amd64|arm64)."""
+_PACKAGES = ("olympos-server", "olympos-runner")
+
+
+def olympos_package_name(tag, family, arch, package="olympos-server"):
+    """Package file name for a tag, OS family (debian|redhat), asset arch (amd64|arm64) and package
+    (olympos-server or olympos-runner, which the release publishes the same way)."""
     version = olympos_asset_version(tag)
+    if package not in _PACKAGES:
+        raise ValueError(f"unknown package {package!r}, expected one of {', '.join(_PACKAGES)}")
     if arch not in _DEB_ARCH:
         raise ValueError(f"unsupported architecture {arch!r}, expected amd64 or arm64")
     if family == "debian":
-        return f"olympos-server_{version}-1_{_DEB_ARCH[arch]}.deb"
+        return f"{package}_{version}-1_{_DEB_ARCH[arch]}.deb"
     if family == "redhat":
-        return f"olympos-server-{version}-1.{_RPM_ARCH[arch]}.rpm"
+        return f"{package}-{version}-1.{_RPM_ARCH[arch]}.rpm"
     raise ValueError(f"unsupported OS family {family!r}, expected debian or redhat")
+
+
+def olympos_ca_from_der(der_base64):
+    """The --ca value of a runner's install command (base64 of the CA's PEM) from the CA certificate as
+    PostgreSQL prints a bytea column with encode(cert_der, 'base64'): base64 of the DER, wrapped at 76."""
+    der = base64.b64decode("".join((der_base64 or "").split()), validate=True)
+    if not der:
+        raise ValueError("no CA certificate: the server's pki_ca table is empty (has the server started once?)")
+    body = base64.b64encode(der).decode()
+    pem = "-----BEGIN CERTIFICATE-----\n" + "\n".join(body[i:i + 64] for i in range(0, len(body), 64)) \
+        + "\n-----END CERTIFICATE-----\n"
+    return base64.b64encode(pem.encode()).decode()
 
 
 # The manifest of an olympos-self copy (internal/backup/manifest.go and self.go in the Olympos repository).
@@ -183,6 +203,7 @@ class FilterModule:
         return {
             "olympos_asset_version": olympos_asset_version,
             "olympos_package_name": olympos_package_name,
+            "olympos_ca_from_der": olympos_ca_from_der,
             "olympos_pg_major": olympos_pg_major,
             "olympos_self_copy_problem": olympos_self_copy_problem,
             "olympos_pick_backup": olympos_pick_backup,

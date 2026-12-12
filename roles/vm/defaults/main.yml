@@ -16,6 +16,13 @@ azure_vm_size: Standard_D2s_v5
 azure_vm_os_disk_size_gb: 64
 azure_vm_os_disk_sku: Premium_LRS
 azure_vm_security_type: TrustedLaunch
+# A data disk at LUN 0 of a new VM (0: none). Required for a restore runner, which keeps Docker's data root on it;
+# the server keeps PostgreSQL on the OS disk.
+azure_vm_data_disk_size_gb: 0
+azure_vm_data_disk_sku: Premium_LRS
+# Encryption at host (temp disk and caches too); needs the subscription feature Microsoft.Compute/EncryptionAtHost.
+# Managed disks are encrypted at rest by Azure without it.
+azure_vm_encryption_at_host: false
 azure_vm_zone: ""
 azure_vm_private_ip: ""
 azure_vm_tags: {}
@@ -30,6 +37,10 @@ olympos_user_known_hosts_file: ~/.ssh/known_hosts
 # created only by the azure play, after this one; the server role checks it (roles/server/tasks/vault_reach.yml).
 olympos_vm_outbound_urls:
   - https://download.postgresql.org/pub/repos/
+# The same for a restore runner: Docker's package repository and Docker Hub, where the test images come from.
+olympos_runner_vm_outbound_urls:
+  - https://download.docker.com/linux/
+  - https://registry-1.docker.io/v2/
 # Seconds to wait for SSH and Python on a new VM.
 olympos_vm_ssh_timeout: 600
 

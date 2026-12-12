@@ -3,14 +3,15 @@
 # in the owner's subnet (or adopts the one that exists), sets ansible_host to its private IP, trusts its host key
 # as read through Azure, checks that the VM reaches the internet, and waits until DNS points at it
 # (README › Create the VM). Without azure_vm_create it does nothing: ansible_host comes from the inventory.
-# Tagged always: every later play needs the VM's address.
+# Tagged always: every later play needs the VM's address. site.yml runs it for the server and its restore runners
+# (olympos_vm_hosts: olympos:olympos_runners; DESIGN.md › Restore runners), recover.yml for the server alone.
 #
 # Before anything else, also without azure_vm_create: the run stops unless Ansible read this repository's
 # ansible.cfg. Ansible reads it only from the current directory (or ANSIBLE_CONFIG); without it there is no
 # pipelining (become_user postgres/olympos then leaves ~/.ansible/tmp behind), no quiet interpreter discovery
 # and no YAML results.
 - name: Create or adopt the Azure VM
-  hosts: olympos
+  hosts: "{{ olympos_vm_hosts | default('olympos') }}"
   gather_facts: false
   become: false
   tags: [always]

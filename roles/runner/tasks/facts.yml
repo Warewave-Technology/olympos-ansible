@@ -1,0 +1,90 @@
+---
+# The runner VM, read-only, before the release role (site.yml play 4, pre_tasks): what to download, what is installed,
+# and the settings that come from the server this runner belongs to (olympos_runner_server).
+- name: Stop on an unsupported runner VM
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['architecture'] in ['x86_64', 'aarch64']
+      - >-
+        (ansible_facts['distribution'] == 'Ubuntu' and ansible_facts['distribution_major_version'] | int >= 22)
+        or (ansible_facts['distribution'] == 'Debian' and ansible_facts['distribution_major_version'] | int >= 12)
+        or (ansible_facts['os_family'] == 'RedHat' and ansible_facts['distribution_major_version'] | int >= 9)
+    fail_msg: >-
+      Unsupported restore runner VM {{ inventory_hostname }}: {{ ansible_facts['distribution'] }}
+      {{ ansible_facts['distribution_version'] }} on {{ ansible_facts['architecture'] }}. Supported are x86_64 and
+      aarch64 with Ubuntu 22.04 or later, Debian 12 or later, and Rocky/Alma 9 or later (docs/install-runner.md › Prerequisites).
+    quiet: true
+
+- name: Map the CPU architecture to the release asset architecture
+  ansible.builtin.set_fact:
+    olympos_vm_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts['architecture']] }}"
+    olympos_vm_family: "{{ ansible_facts['os_family'] | lower }}"
+
+- name: Stop when the server of the runner is not in the inventory
+  ansible.builtin.assert:
+    that: olympos_runner_server | length == 0 or olympos_runner_server in hostvars
+    fail_msg: >-
+      olympos_runner_server is {{ olympos_runner_server }}, which is no host of this inventory. Name the server's
+      inventory host, or leave it empty and set olympos_version, olympos_runner_gateway and olympos_runner_ca.
+    quiet: true
+
+# The runner's release is the server's (docs/upgrade.md: upgrade the server first, then each runner to the same release),
+# unless the runner host sets olympos_version itself.
+- name: Take the release, the gateway and the ingest endpoint from the server
+  ansible.builtin.set_fact:
+    olympos_version: "{{ olympos_version | default(olympos_runner_server_vars.olympos_version | default('')) }}"
+    olympos_runner_gateway_effective: "{{ olympos_runner_gateway or olympos_runner_server_vars.olympos_gateway_url | default('') }}"
+    olympos_runner_ingest_effective: >-
+      {{ {'host': olympos_runner_ingest_host, 'port': olympos_runner_ingest_port | int}
+         if olympos_runner_ingest_host | length > 0 else
+         ({'host': olympos_runner_server_ingest_url | urlsplit('hostname'),
+           'port': (olympos_runner_server_ingest_url | urlsplit('port') or 443) | int}
+          if olympos_runner_server_ingest and olympos_runner_server_ingest_url | length > 0 else
+          ({'host': olympos_runner_server_vars.olympos_gateway_url | default('') | regex_replace(':[0-9]+$', ''),
+            'port': olympos_runner_server_vars.olympos_ingest_port | default(9444) | int}
+           if olympos_runner_server_ingest else {})) }}
+
+- name: Stop when the gateway is not host:port
+  ansible.builtin.assert:
+    that: olympos_runner_gateway_effective is match('^[^:/ ]+:[0-9]+$')
+    fail_msg: >-
+      The gateway of runner {{ inventory_hostname }} is '{{ olympos_runner_gateway_effective }}', not host:port. It is the
+      server's olympos_gateway_url (olympos_runner_server: {{ olympos_runner_server or 'none' }}), or olympos_runner_gateway.
+    quiet: true
+
+- name: Stop when the ingest endpoint is not a host name and a port
+  ansible.builtin.assert:
+    that:
+      - olympos_runner_ingest_effective.host is not match('^[0-9.]+$') and ':' not in olympos_runner_ingest_effective.host
+      - olympos_runner_ingest_effective.port | int >= 1 and olympos_runner_ingest_effective.port | int <= 65535
+    fail_msg: >-
+      runner.yaml ingest needs a host name (not an IP address) and a port, got {{ olympos_runner_ingest_effective }}
+      (olympos_runner_ingest_host and olympos_runner_ingest_port, or the server's ingest settings).
+    quiet: true
+  when: olympos_runner_ingest_effective | length > 0
+
+# The status abbreviation tells an installed package (ii) from one removed but not purged (rc), which still has a
+# version.
+- name: Read the installed olympos-runner version (Debian family)
+  ansible.builtin.command: dpkg-query -W -f='${db:Status-Abbrev}|${Version}' olympos-runner
+  register: olympos_runner_dpkg_query
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: olympos_vm_family == 'debian'
+
+- name: Read the installed olympos-runner version (RedHat family)
+  ansible.builtin.command: rpm -q --qf '%{VERSION}-%{RELEASE}' olympos-runner  # noqa: command-instead-of-module
+  register: olympos_runner_rpm_query
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: olympos_vm_family == 'redhat'
+
+- name: Record the installed olympos-runner version ("" when not installed)
+  ansible.builtin.set_fact:
+    olympos_runner_installed_version: >-
+      {{ (olympos_runner_dpkg_query.stdout.split('|')[1] | trim
+          if olympos_runner_dpkg_query.rc == 0 and olympos_runner_dpkg_query.stdout is match('^ii') else '')
+         if olympos_vm_family == 'debian' else
+         (olympos_runner_rpm_query.stdout | trim if olympos_runner_rpm_query.rc == 0 else '') }}

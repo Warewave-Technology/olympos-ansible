@@ -1,0 +1,20 @@
+# olympos-runner configuration (docs/install-runner.md › runner.yaml), written by olympos-ansible (roles/runner) on
+# every run: change the inventory, not this file. Unknown keys are an error.
+server: {{ olympos_runner_gateway_effective | to_json }}
+{% if olympos_runner_server_name | length > 0 %}
+serverName: {{ olympos_runner_server_name | to_json }}
+{% endif %}
+{% if olympos_runner_limits_share | string | length > 0 or olympos_runner_limits_rootfs_bytes | string | length > 0 %}
+limits:
+{% if olympos_runner_limits_share | string | length > 0 %}
+  share: {{ olympos_runner_limits_share }}
+{% endif %}
+{% if olympos_runner_limits_rootfs_bytes | string | length > 0 %}
+  rootfsBytes: {{ olympos_runner_limits_rootfs_bytes | int }}
+{% endif %}
+{% endif %}
+{% if olympos_runner_ingest_effective | length > 0 %}
+ingest:
+  host: {{ olympos_runner_ingest_effective.host | to_json }}
+  port: {{ olympos_runner_ingest_effective.port | int }}
+{% endif %}

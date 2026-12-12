@@ -1,0 +1,172 @@
+---
+# Docker Engine with user namespace remapping and the overlay2 driver (docs/install-runner.md › Prerequisites).
+# daemon.json is written before Docker is installed, because its package starts Docker at once: images and volumes
+# made before the remapping are not visible with it. A docker command already on the VM is kept as it is; otherwise
+# Docker Engine comes from Docker's repository, its key checked against Docker's published fingerprint.
+- name: Read Docker's daemon.json
+  ansible.builtin.slurp:
+    src: /etc/docker/daemon.json
+  register: olympos_runner_daemon_file
+  failed_when: false
+
+- name: Work out Docker's daemon.json
+  ansible.builtin.set_fact:
+    olympos_runner_daemon_have: >-
+      {{ (olympos_runner_daemon_file.content | b64decode | from_json) if olympos_runner_daemon_file.content is defined else {} }}
+    olympos_runner_daemon_want: >-
+      {{ ((olympos_runner_daemon_file.content | b64decode | from_json) if olympos_runner_daemon_file.content is defined else {})
+         | combine(olympos_runner_docker_daemon, olympos_runner_docker_daemon_required, recursive=true) }}
+
+- name: Create Docker's configuration directory
+  ansible.builtin.file:
+    path: /etc/docker
+    state: directory
+    mode: "0755"
+
+- name: Write Docker's daemon.json
+  ansible.builtin.copy:
+    dest: /etc/docker/daemon.json
+    content: "{{ olympos_runner_daemon_want | to_nice_json }}\n"
+    mode: "0644"
+  register: olympos_runner_daemon_json
+  when: olympos_runner_daemon_want != olympos_runner_daemon_have
+
+- name: Look for a docker command
+  ansible.builtin.stat:
+    path: /usr/bin/docker
+    get_checksum: false
+  register: olympos_runner_docker_bin
+
+- name: Install Docker Engine from Docker's repository
+  when: not olympos_runner_docker_bin.stat.exists
+  block:
+    - name: Install the tools for the repository key (Debian family)
+      ansible.builtin.apt:
+        name: [ca-certificates, gnupg]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: olympos_vm_family == 'debian'
+
+    - name: Install the tools for the repository key (RedHat family)
+      ansible.builtin.dnf:
+        name: gnupg2
+        state: present
+      when: olympos_vm_family == 'redhat'
+
+    - name: Create the directory of the repository key
+      ansible.builtin.file:
+        path: "{{ olympos_runner_docker_key | dirname }}"
+        state: directory
+        mode: "0755"
+
+    - name: Download Docker's repository key
+      ansible.builtin.get_url:
+        url: "{{ olympos_runner_docker_repo }}/gpg"
+        dest: "{{ olympos_runner_docker_key }}"
+        mode: "0644"
+        force: true
+      register: olympos_runner_docker_key_download
+      retries: 3
+      delay: 5
+      until: olympos_runner_docker_key_download is succeeded
+      changed_when: false  # checked below on every run; only the repository using it is a change
+
+    - name: Read the fingerprints of Docker's repository key
+      ansible.builtin.command:
+        argv: [gpg, --batch, --show-keys, --with-colons, "{{ olympos_runner_docker_key }}"]
+      register: olympos_runner_docker_key_show
+      changed_when: false
+      check_mode: false
+
+    - name: Stop unless the key is Docker's
+      ansible.builtin.assert:
+        that: >-
+          olympos_runner_docker_key_show.stdout_lines
+          | select('match', '^fpr:{9}' ~ olympos_runner_docker_key_fingerprint ~ ':') | list | length > 0
+        fail_msg: >-
+          The key at {{ olympos_runner_docker_repo }}/gpg does not have Docker's fingerprint
+          {{ olympos_runner_docker_key_fingerprint }}; nothing was installed from that repository. Check the VM's network
+          path (a proxy that answers for download.docker.com) before running again.
+        quiet: true
+
+    - name: Add Docker's repository (Debian family)
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/docker.sources
+        content: |
+          Types: deb
+          URIs: {{ olympos_runner_docker_repo }}
+          Suites: {{ ansible_facts['distribution_release'] }}
+          Components: stable
+          Architectures: {{ olympos_vm_arch }}
+          Signed-By: {{ olympos_runner_docker_key }}
+        mode: "0644"
+      when: olympos_vm_family == 'debian'
+
+    - name: Add Docker's repository (RedHat family)
+      ansible.builtin.yum_repository:
+        name: docker-ce-stable
+        description: Docker CE Stable - $basearch
+        baseurl: "{{ olympos_runner_docker_repo }}/$releasever/$basearch/stable"
+        gpgcheck: true
+        gpgkey: file://{{ olympos_runner_docker_key }}
+        enabled: true
+      when: olympos_vm_family == 'redhat'
+
+    - name: Install Docker Engine (Debian family)
+      ansible.builtin.apt:
+        name: "{{ olympos_runner_docker_packages }}"
+        state: present
+        update_cache: true
+      when: olympos_vm_family == 'debian'
+
+    - name: Install Docker Engine (RedHat family)
+      ansible.builtin.dnf:
+        name: "{{ olympos_runner_docker_packages }}"
+        state: present
+      when: olympos_vm_family == 'redhat'
+
+- name: Install setfacl, which the runner uses on its run directories
+  ansible.builtin.package:
+    name: acl
+    state: present
+
+- name: Start Docker and start it at boot
+  ansible.builtin.systemd_service:
+    name: docker
+    enabled: true
+    state: started
+  register: olympos_runner_docker_started
+
+# A Docker that ran before daemon.json changed reads it only when it starts again.
+- name: Restart Docker for its new daemon.json
+  ansible.builtin.systemd_service:
+    name: docker
+    state: restarted
+  when: olympos_runner_daemon_json is changed and olympos_runner_docker_started is not changed  # noqa: no-handler
+
+# What the runner itself refuses a test server without (docker_not_isolated, docker_no_quota).
+- name: Read Docker's settings
+  ansible.builtin.command:
+    argv: [docker, info, --format, json]
+  register: olympos_runner_docker_info
+  changed_when: false
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: Stop unless Docker remaps users, uses overlay2 and keeps its data on the data disk
+  ansible.builtin.assert:
+    that:
+      - olympos_runner_docker.SecurityOptions | select('search', 'name=userns') | list | length > 0
+      - olympos_runner_docker.Driver == 'overlay2'
+      - olympos_runner_docker.DockerRootDir is match('^' ~ olympos_runner_docker_root ~ '(/|$)')
+    fail_msg: >-
+      Docker on {{ inventory_hostname }} has security options {{ olympos_runner_docker.SecurityOptions }}, driver
+      {{ olympos_runner_docker.Driver }} and data root {{ olympos_runner_docker.DockerRootDir }}. The runner needs
+      name=userns (userns-remap in /etc/docker/daemon.json), the overlay2 driver (the containerd image store turned off:
+      features.containerd-snapshotter false) and the data root below {{ olympos_runner_docker_root }}. Check
+      olympos_runner_docker_daemon for a setting that overrides these.
+    quiet: true
+  vars:
+    olympos_runner_docker: "{{ olympos_runner_docker_info.stdout | from_json }}"
+  when: not ansible_check_mode

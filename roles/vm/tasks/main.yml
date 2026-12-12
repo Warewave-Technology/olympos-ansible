@@ -18,14 +18,28 @@
           azure_vm_create needs olympos_azure_vm: true (the new VM gets the managed identity). For a VM outside
           Azure, set azure_vm_create: false and put its address in ansible_host.
         quiet: true
+      when: not olympos_vm_is_runner
 
     - name: Stop when a required variable is missing
       ansible.builtin.assert:
         that: (lookup('ansible.builtin.vars', item, default='') | string | trim) != ''
         fail_msg: "{{ item }} must be set in the inventory when azure_vm_create is true (see inventory/example.yml)."
         quiet: true
-      loop: [azure_subscription_id, azure_location, azure_vm_name, azure_vm_resource_group, azure_vm_subnet_id,
-             azure_vm_image, azure_vm_ssh_public_key_path, ansible_user, olympos_public_url, olympos_gateway_url]
+      loop: >-
+        {{ ['azure_subscription_id', 'azure_location', 'azure_vm_name', 'azure_vm_resource_group', 'azure_vm_subnet_id',
+            'azure_vm_image', 'azure_vm_ssh_public_key_path', 'ansible_user']
+           + ([] if olympos_vm_is_runner else ['olympos_public_url', 'olympos_gateway_url']) }}
+
+    # Docker's data root goes on the data disk (roles/runner/tasks/disk.yml), never on the OS disk.
+    - name: Stop when a restore runner's VM would have no data disk
+      ansible.builtin.assert:
+        that: olympos_vm_has_data_disk | bool
+        fail_msg: >-
+          {{ inventory_hostname }} is a restore runner (group olympos_runners): set azure_vm_data_disk_size_gb (for
+          example 128) for the data disk that holds Docker's data root and the restored test databases. Size it for
+          the largest backup you test: a test books the backup's size x 4 (PostgreSQL), x 3 or x 1.5 (ClickHouse).
+        quiet: true
+      when: olympos_vm_is_runner
 
     - name: Stop when azure_vm_image is neither a URN nor a resource ID
       ansible.builtin.assert:
@@ -132,7 +146,8 @@
       ansible.builtin.fail:
         msg: >-
           Check mode: the VM {{ azure_vm_name }} does not exist yet in {{ azure_vm_resource_group }}; a real run creates it
-          (size {{ azure_vm_size }}, image {{ azure_vm_image }}, subnet {{ azure_vm_subnet_id }}, no public IP). The
+          (size {{ azure_vm_size }}, image {{ azure_vm_image }}, subnet {{ azure_vm_subnet_id }}, no public IP{{
+          ', a ' ~ azure_vm_data_disk_size_gb ~ ' GB data disk' if olympos_vm_has_data_disk | bool else '' }}). The
           later plays need the VM, so the dry run stops here.
       when: ansible_check_mode and not olympos_vm_exists
 
@@ -149,6 +164,7 @@
 - name: Reach the VM
   ansible.builtin.import_tasks: connect.yml
 
+# A runner has no DNS name of its own: it only dials out to the gateway.
 - name: Wait for DNS
   ansible.builtin.import_tasks: dns.yml
-  when: azure_vm_dns_wait | bool
+  when: azure_vm_dns_wait | bool and not olympos_vm_is_runner

@@ -1,5 +1,6 @@
 ---
-# A VM that exists is adopted as it is: its size, image, disks and tags are not compared and never changed.
+# A VM that exists is adopted as it is: its size, image, disks and tags are not compared and never changed (a
+# restore runner's must have a data disk at LUN 0, and encryption at host when it is asked for).
 # It must have one network interface (owner's decision), be in azure_vm_subnet_id, have no public IP and be
 # running; otherwise the run stops before any write. Resource IDs are compared in lower case (ARM does not keep
 # one spelling).
@@ -60,3 +61,27 @@
       az vm start --resource-group {{ azure_vm_resource_group }} --name {{ azure_vm_name }} --subscription {{ azure_subscription_id }}
     quiet: true
   when: olympos_vm_exists
+
+# Only what a restore runner needs; size and SKU of the disk are not compared.
+- name: Stop when the VM has no data disk at LUN 0
+  ansible.builtin.assert:
+    that: olympos_vm.storageProfile.dataDisks | default([], true) | selectattr('lun', 'equalto', 0) | list | length == 1
+    fail_msg: >-
+      The VM {{ azure_vm_name }} has no data disk at LUN 0, and a restore runner keeps Docker's data root on it. The
+      playbook does not change the VM: attach one yourself, then run it again:
+      az vm disk attach --resource-group {{ azure_vm_resource_group }} --vm-name {{ azure_vm_name }} --new --lun 0
+      --name {{ azure_vm_name }}-data --size-gb {{ azure_vm_data_disk_size_gb }} --sku {{ azure_vm_data_disk_sku }}
+      --subscription {{ azure_subscription_id }}
+    quiet: true
+  when: olympos_vm_exists and olympos_vm_has_data_disk | bool
+
+- name: Stop when the VM has no encryption at host
+  ansible.builtin.assert:
+    that: (olympos_vm.securityProfile | default({}, true)).encryptionAtHost | default(false, true) | bool
+    fail_msg: >-
+      azure_vm_encryption_at_host is true, but the VM {{ azure_vm_name }} has no encryption at host. The playbook does
+      not change the VM: turn it on yourself (deallocate the VM, then az vm update --resource-group
+      {{ azure_vm_resource_group }} --name {{ azure_vm_name }} --set securityProfile.encryptionAtHost=true
+      --subscription {{ azure_subscription_id }}, then start it), or set azure_vm_encryption_at_host: false.
+    quiet: true
+  when: olympos_vm_exists and azure_vm_encryption_at_host | bool

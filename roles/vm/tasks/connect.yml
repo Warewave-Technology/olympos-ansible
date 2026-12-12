@@ -1,6 +1,7 @@
 ---
-# On the VM itself: SSH and Python up, then outbound HTTPS. The VM has no public IP, so the packages (PGDG) are
-# reached through the subnet's outbound path (the owner's NAT gateway); without it the install would fail halfway.
+# On the VM itself: SSH and Python up, then outbound HTTPS. The VM has no public IP, so the packages (PGDG; Docker
+# and Docker Hub for a restore runner) are reached through the subnet's outbound path (the owner's NAT gateway);
+# without it the install would fail halfway.
 # Any HTTP answer counts as reachable; only no answer at all stops the run. The Key Vault may not exist yet at this
 # point (the azure play creates it), so the server role checks it (roles/server/tasks/vault_reach.yml).
 - name: Wait for SSH on the VM
@@ -13,7 +14,7 @@
     method: HEAD
     timeout: 15
     status_code: [-1]
-  loop: "{{ olympos_vm_outbound_urls }}"
+  loop: "{{ olympos_runner_vm_outbound_urls if olympos_vm_is_runner else olympos_vm_outbound_urls }}"
   register: olympos_vm_outbound
   changed_when: false
   check_mode: false
@@ -25,7 +26,8 @@
       The VM {{ azure_vm_name }} ({{ olympos_vm_private_ip }}) cannot reach {{ olympos_vm_unreachable | join(', ') }}
       ({{ olympos_vm_outbound.results | rejectattr('status', 'gt', 0) | map(attribute='msg') | first | default('') }}).
       It has no public IP, so its subnet (azure_vm_subnet_id) needs an outbound path: a NAT gateway or a firewall
-      route. The install needs the PostgreSQL packages. Fix the outbound path, then run the playbook again.
+      route. The install needs {{ 'Docker and its images' if olympos_vm_is_runner else 'the PostgreSQL packages' }}. Fix the
+      outbound path, then run the playbook again.
   vars:
     olympos_vm_unreachable: "{{ olympos_vm_outbound.results | rejectattr('status', 'gt', 0) | map(attribute='item') | list }}"
   when: olympos_vm_unreachable | length > 0
