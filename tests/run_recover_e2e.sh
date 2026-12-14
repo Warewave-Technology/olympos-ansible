@@ -13,10 +13,11 @@
 #      with pg_dump -Fc (tests/self_copy.py): R1 in both members of a destination group (fake storage
 #      accounts A and B), R2 (newer, one more row) only in B
 #   2  recover.yml against the old VM: refused (it has data that recover.yml did not restore)
-#   3  new VM: recover.yml restores R2 (the newest over both members) and starts the server
+#   3  new VM: recover.yml restores R2 (the newest over both members) and starts the server; with
+#      olympos_pg_dump_majors: [15] the clients 15, 16 and 17 are installed and the restore still takes pg_restore 16
 #   4  new VM again: nothing to do, PLAY RECAP changed=0
 #   5  another new VM, olympos_database: external: package and config against the DSN secret, no PostgreSQL
-#      server on the VM
+#      server on the VM, the clients 15, 16 and 17
 # The containers (olympos-ans-rec-*), their images and the temporary files are removed on exit, also on
 # failure. OLYMPOS_E2E_KEEP=1 keeps them (and the logs) for debugging.
 set -euo pipefail
@@ -113,6 +114,14 @@ psql_on() { local c="$1" db="$2"; shift 2; on "$c" runuser -u postgres -- psql -
 changed_total() {
   awk '/^PLAY RECAP/ {r=1; next} r && /changed=/ {for (i=1; i<=NF; i++) if ($i ~ /^changed=/) {sub("changed=","",$i); s+=$i}} END {print s+0}' "$log"
 }
+pg_dumps_on() { # pg_dumps_on <container> <major>...: the pg_dump of each major is installed
+  local c="$1" m dir=/usr/lib/postgresql/%s/bin; shift
+  [ "$distro" = ubuntu ] || dir=/usr/pgsql-%s/bin
+  for m in "$@"; do
+    # shellcheck disable=SC2059
+    on "$c" test -x "$(printf "$dir" "$m")/pg_dump" || return 1
+  done
+}
 tail_log() { say "--- last lines of $log"; tail -n 40 "$log"; }
 writes_since() { # writes_since <line>: Azure write calls in the fake az log after that line
   tail -n +"$(($1 + 1))" "$work/$distro-az.log" | python3 -I -c '
@@ -194,7 +203,8 @@ PY
   : > "$work/$distro-az.log"
   docker build -q -t "$image" "$here/containers/$distro" >/dev/null
   cat > "$work/recover-vars.json" <<EOF
-{"olympos_recover_sources": [
+{"olympos_pg_dump_majors": [15],
+ "olympos_recover_sources": [
    {"type": "azure_blob", "account": "stolymposgone", "container": "olympos"},
    {"type": "azure_blob", "account": "stolymposa", "container": "olympos", "prefix": "weu"},
    {"type": "azure_blob", "account": "stolymposb", "container": "olympos"}]}
@@ -235,6 +245,9 @@ EOF
   in_log "Could not read azure_blob stolymposgone/olympos" && pass "the unreachable member was reported and skipped" \
     || fail "no report of the unreachable member"
   check "the restored rows are r1 and r2" test "$(psql_on "$new" olympos 'select string_agg(note, $$,$$ order by note) from e2e_marker')" = r1,r2
+  # olympos_pg_dump_majors: [15] adds client 15; the restore still takes pg_restore 16 (15 cannot read the dump,
+  # 17 sends SET transaction_timeout), so its success shows the choice held.
+  check "the PostgreSQL clients 15, 16 and 17 are installed" pg_dumps_on "$new" 15 16 17
   check "the database olympos is owned by olympos" test "$(psql_on "$new" postgres "select pg_get_userbyid(datdba) from pg_database where datname = 'olympos'")" = olympos
   check "the table e2e_marker is owned by olympos" test "$(psql_on "$new" olympos "select tableowner from pg_tables where tablename = 'e2e_marker'")" = olympos
   check "goose_db_version came with the dump" test "$(psql_on "$new" olympos "select to_regclass('goose_db_version')")" = goose_db_version
@@ -279,7 +292,7 @@ json.dump(state, open(sys.argv[1], "w"), indent=2)
 PY
   start_vm "$ext"
   playbook "$ext" 5-external recover.yml -e "olympos_version=$version" -e olympos_database=external \
-    -e olympos_database_dsn_ref=kv://kv-olympos-test/olympos-db-dsn
+    -e olympos_database_dsn_ref=kv://kv-olympos-test/olympos-db-dsn -e '{"olympos_pg_dump_majors": [15]}'
   [ "$rc" -eq 0 ] && pass "recover.yml succeeded" || { fail "recover.yml failed (rc=$rc)"; tail_log; }
   require
   check "the DSN never shows in the output" test -z "$(grep -F 'e2e-not-a-password' "$log" || true)"
@@ -287,10 +300,10 @@ PY
   check "config.yaml has no local dsn" on "$ext" sh -c '! grep -q "dsn: postgres" /etc/olympos/config.yaml'
   if [ "$distro" = ubuntu ]; then
     check "no PostgreSQL server is installed" on "$ext" sh -c '! dpkg-query -W -f "\${db:Status-Status}\n" postgresql-16 2>/dev/null | grep -qx installed'
-    check "the PostgreSQL 17 client is installed" on "$ext" test -x /usr/lib/postgresql/17/bin/pg_dump
+    check "the PostgreSQL clients 15, 16 and 17 are installed" pg_dumps_on "$ext" 15 16 17
   else
     check "no PostgreSQL server is installed" on "$ext" sh -c '! rpm -q postgresql16-server'
-    check "the PostgreSQL 17 client is installed" on "$ext" test -x /usr/pgsql-17/bin/pg_dump
+    check "the PostgreSQL clients 15, 16 and 17 are installed" pg_dumps_on "$ext" 15 16 17
   fi
   check "no restore marker" on "$ext" test ! -e /var/lib/olympos/recovered-from.json
   st="$(unit_state "$ext")"

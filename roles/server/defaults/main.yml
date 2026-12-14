@@ -6,6 +6,12 @@ olympos_database: local
 # External database only: the kv://<vault>/<secret> reference of an existing secret that holds the DSN.
 # The playbook never reads the secret; the server resolves it at start.
 olympos_database_dsn_ref: ""
+# Extra pg_dump majors for the targets' PostgreSQL (README › PostgreSQL clients for your targets). Olympos dumps a
+# target with the lowest pg_dump it has at or above the target's major, and a dump restores only into that pg_dump's
+# major or newer. The VM always has the clients 16 and 17; list here every other major your targets run, for
+# example [13, 14, 15]. Integers from 13 up, from PGDG, with a local or an external database. A major taken off the
+# list again is not removed from the VM.
+olympos_pg_dump_majors: []
 # recover.yml only: the verified olympos-self dump on the control node, restored into the empty database
 # olympos before the first start (tasks/restore.yml), and the manifest it came with.
 olympos_restore_dump: ""

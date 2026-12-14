@@ -10,14 +10,15 @@
 - name: Stop when the dump needs a newer pg_restore or PostgreSQL server
   ansible.builtin.assert:
     that:
-      - olympos_restore_tool_major | int <= olympos_pg_client_major | int
+      - olympos_pg_restore_major | int in olympos_pg_client_majors | map('int') | list
       - olympos_restore_server_major | int <= olympos_pg_server_major | int
     fail_msg: >-
       The dump of run {{ olympos_restore_manifest.run_id }} was written by {{ olympos_restore_manifest.tool_version
       | default('an unknown pg_dump') }} from PostgreSQL {{ olympos_restore_manifest.server_version | default('unknown') }}.
-      This VM has pg_restore {{ olympos_pg_client_major }} and PostgreSQL {{ olympos_pg_server_major }}; restore
-      needs a pg_restore with at least the major version of the pg_dump and a server at least as new as the
-      source. Restore it by hand (docs/restore-olympos.md) on a VM with newer PostgreSQL packages.
+      It needs pg_restore {{ olympos_pg_restore_major | trim }} (the pg_dump's major, at least the server's) and a
+      server at least as new as the source; this VM has pg_restore {{ olympos_pg_client_majors | join(', ') }} and
+      PostgreSQL {{ olympos_pg_server_major }}. Restore it by hand (docs/restore-olympos.md) on a VM with newer
+      PostgreSQL packages.
     quiet: true
   vars:
     olympos_restore_tool_major: "{{ olympos_restore_manifest.tool_version | default('') | olympos_pg_major }}"

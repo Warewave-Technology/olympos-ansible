@@ -38,7 +38,8 @@ server that answers `/readyz`. Running it again with a newer tag upgrades.
 - Release verification on the control node before anything is copied: `SHA256SUMS-<arch>` (strict, the
   single file) and `cosign verify-blob` with the `.sigstore.json` bundle and the release workflow identity,
   exactly as `docs/install.md` › Verifying releases.
-- VM: PostgreSQL 16 (+ client 17) from PGDG as in `docs/install-systemd.md` (Ubuntu 22.04/24.04, Debian 12,
+- VM: PostgreSQL 16 (+ client 17, and the clients in `olympos_pg_dump_majors`, added later for targets of
+  older majors) from PGDG as in `docs/install-systemd.md` (Ubuntu 22.04/24.04, Debian 12,
   Rocky/Alma 9; on EL with `postgresql16-contrib` and `EL-9-$(uname -m)`), role and database `olympos`, the
   package, `/etc/olympos/config.yaml` from a template, UI TLS files to `/etc/olympos/tls/ui.{crt,key}`
   (`0640 root:olympos`), a systemd drop-in with `CAP_NET_BIND_SERVICE` when the UI port is below 1024,
@@ -147,8 +148,8 @@ a VM the answer to a lost server is a playbook that rebuilds it. `recover.yml`:
   `/var/lib/olympos/recovered-from.json` says an earlier `recover.yml` restored it; then the restore is skipped
   and the run continues, so a re-run after a later failure works and a second run changes nothing. A failed
   restore drops `olympos_restored`. Another installed version is refused (upgrades stay with `site.yml`).
-- **External database**: the server role installs only the PGDG client and renders `database.dsnRef`; no
-  PostgreSQL server, no pre-upgrade dump. `site.yml` refuses `olympos_database: external` (its azure role's
+- **External database**: the server role installs only the PGDG clients (16, 17, `olympos_pg_dump_majors`) and
+  renders `database.dsnRef`; no PostgreSQL server, no pre-upgrade dump. `site.yml` refuses `olympos_database: external` (its azure role's
   guards against new keys next to data rely on seeing the local database), so upgrading such a server is by
   hand for now.
 - The dump stays on the control node only while the run needs it: `.cache/recover/` (0700) is removed when the

@@ -35,9 +35,14 @@ olympos_report_min_days: >-
 # The metrics listener doubles as the health endpoint (listen.metrics in config.yaml).
 olympos_metrics_listen: 127.0.0.1:9090
 
-# PostgreSQL 16 server (+ client 17) from PGDG, docs/install-systemd.md section 2.
+# PostgreSQL 16 server (+ client 17 and olympos_pg_dump_majors) from PGDG, docs/install-systemd.md section 2.
 olympos_pg_server_major: 16
 olympos_pg_client_major: 17
+# Every PostgreSQL client installed: the server's, client 17 and olympos_pg_dump_majors (from 13 up, checked in
+# tasks/main.yml), also with an external database, whose pg_dump 16 the VM needs as well.
+olympos_pg_client_majors: >-
+  {{ ([olympos_pg_server_major, olympos_pg_client_major] + (olympos_pg_dump_majors | map('int') | list))
+     | unique | sort }}
 # systemd unit of the PostgreSQL server per OS family.
 olympos_pg_service: "{{ 'postgresql' if olympos_vm_family == 'debian' else 'postgresql-' ~ olympos_pg_server_major }}"
 # pg_restore for recover.yml (tasks/restore.yml): the major version of the pg_dump that wrote the dump, at

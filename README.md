@@ -95,8 +95,9 @@ to work with). With `azure_vm_create`, the dry run needs the VM to exist already
    service is stopped), the run stops instead of assuming there is no data: start PostgreSQL and run again.
 2. On the control node: download and verify the release (checksums and `cosign verify-blob`), then the Azure
    resources.
-3. On the VM: PostgreSQL, the package, `/etc/olympos/config.yaml`, TLS files, the firewalld ports (when
-   firewalld runs), service.
+3. On the VM: PostgreSQL and the clients your targets need ([PostgreSQL clients for your
+   targets](#postgresql-clients-for-your-targets)), the package, `/etc/olympos/config.yaml`, TLS files, the
+   firewalld ports (when firewalld runs), service.
 
 Play 0 lives in `vm.yml` and play 1 in `facts.yml`; `recover.yml` uses both.
 
@@ -311,6 +312,23 @@ Rights of the signed-in account, besides those under [Prerequisites](#prerequisi
 `virtualNetworks/join/action` on its VNet, for the endpoint and the zone link (*Network Contributor* on the VNet);
 *Owner* or *User Access Administrator* on `azure_resource_group` for the custom role, its assignment and the lock.
 
+## PostgreSQL clients for your targets
+
+Olympos backs up a PostgreSQL target with the lowest `pg_dump` it has at or above the target's major version, and a
+dump restores only into that `pg_dump`'s major or a newer one. The VM always gets the clients 16 and 17 from PGDG,
+with a local or an external database. Without more, a PostgreSQL 15 target is dumped by `pg_dump` 16 and its backup
+can never go back into a PostgreSQL 15; a restore test (see [Restore runners](#restore-runners)) then runs on
+PostgreSQL 16 instead and says so. List every other major your targets run:
+
+```yaml
+olympos_pg_dump_majors: [13, 14, 15]
+```
+
+Each one adds `postgresql-client-<N>` (Ubuntu, Debian) or `postgresql<N>` (Rocky, Alma), from 13 up. Set it before the
+first backups of those targets: a backup already taken keeps the major it was dumped with. A major taken off the
+list is not removed from the VM. `recover.yml` needs none of them: Olympos dumps its own PostgreSQL 16 with
+`pg_dump` 16, which is always there ([Which copy is restored](#which-copy-is-restored)).
+
 ## Native ClickHouse backups
 
 A ClickHouse job can take native backups: ClickHouse runs its own `BACKUP` and sends the files to the Olympos
@@ -432,7 +450,8 @@ Two cases, chosen by `olympos_database`:
 - **`external`** (for example Azure Database for PostgreSQL). The database survived the VM: the server is
   installed against it. Set `olympos_database_dsn_ref` to the Key Vault secret that holds its DSN
   (`kv://<vault>/olympos-db-dsn`); the playbook checks that the secret exists but never reads it. Only the
-  PostgreSQL client (for backups of your targets) is installed on the VM, no server.
+  PostgreSQL clients (for backups of your targets, [PostgreSQL clients for your
+  targets](#postgresql-clients-for-your-targets)) are installed on the VM, no server.
 
 Then:
 

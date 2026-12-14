@@ -66,6 +66,7 @@ all:
           #                                 # (auth.mode is not a variable: config.yaml always has auth.mode: entra,
           #                                 # since Olympos v0.5 defaults to local accounts, which this installer does not set up)
           # olympos_skip_check_config: false  # skip `olympos-server check-config -db` after install
+          # olympos_pg_dump_majors: [13, 14, 15]  # pg_dump of every other PostgreSQL major your targets run (16 and 17 always)
 
           # --- Native ClickHouse backups (README › Native ClickHouse backups) ---
           # olympos_ingest: false           # true: the ingest endpoint ClickHouse sends native backups to

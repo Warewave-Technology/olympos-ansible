@@ -34,6 +34,17 @@
       external; external needs olympos_database_dsn_ref (kv://<vault>/<secret>).
     quiet: true
 
+- name: Stop when olympos_pg_dump_majors is invalid
+  ansible.builtin.assert:
+    that:
+      - olympos_pg_dump_majors is sequence and olympos_pg_dump_majors is not string and olympos_pg_dump_majors is not mapping
+      - olympos_pg_dump_majors | map('string') | reject('match', '^[0-9]+$') | list | length == 0
+      - olympos_pg_dump_majors | map('int') | select('lt', 13) | list | length == 0
+    fail_msg: >-
+      olympos_pg_dump_majors is a list of PostgreSQL major versions from 13 up, for example [13, 14, 15] (got
+      {{ olympos_pg_dump_majors }}). List the majors your targets run; 16 and 17 are always installed.
+    quiet: true
+
 - name: Stop when the report archive settings are invalid
   ansible.builtin.assert:
     that:

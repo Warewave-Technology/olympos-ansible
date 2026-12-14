@@ -1,7 +1,9 @@
 ---
 # Olympos' own database: PostgreSQL 16 on this VM, as in docs/install-systemd.md section 2. The server
-# package comes from PGDG, which also provides the pg_dump 13-17 that backups of the targets need.
-# With an external database (olympos_database: external) only that client is installed: no server, no role,
+# package comes from PGDG, which also provides the pg_dump of every major the targets run: the clients
+# olympos_pg_client_majors (16, 17 and olympos_pg_dump_majors), so a target's backup is dumped by its own major
+# and restores into it.
+# With an external database (olympos_database: external) only those clients are installed: no server, no role,
 # no database on the VM.
 - name: Install PostgreSQL from PGDG (Debian family)
   when: olympos_vm_family == 'debian'
@@ -26,11 +28,11 @@
       changed_when: true
       when: olympos_pgdg_repo.results | selectattr('stat.exists') | list | length == 0
 
-    - name: Install the PostgreSQL server and client
+    - name: Install the PostgreSQL server and clients
       ansible.builtin.apt:
         name: >-
           {{ (['postgresql-' ~ olympos_pg_server_major] if olympos_database == 'local' else [])
-             + ['postgresql-client-' ~ olympos_pg_client_major] }}
+             + (olympos_pg_client_majors | map('string') | map('regex_replace', '^', 'postgresql-client-') | list) }}
         state: present
         update_cache: true
         cache_valid_time: 3600
@@ -52,12 +54,12 @@
       register: olympos_dnf_module_disable
       changed_when: "'Nothing to do' not in olympos_dnf_module_disable.stdout"
 
-    - name: Install the PostgreSQL server, contrib and client
+    - name: Install the PostgreSQL server, contrib and clients
       ansible.builtin.dnf:
         name: >-
           {{ (['postgresql' ~ olympos_pg_server_major ~ '-server', 'postgresql' ~ olympos_pg_server_major ~ '-contrib']
               if olympos_database == 'local' else [])
-             + ['postgresql' ~ olympos_pg_client_major] }}
+             + (olympos_pg_client_majors | map('string') | map('regex_replace', '^', 'postgresql') | list) }}
         state: present
 
     - name: Look for the initialised PostgreSQL data directory
