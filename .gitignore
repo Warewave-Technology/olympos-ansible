@@ -1,5 +1,5 @@
 .superpowers/
 .cache/
-inventory/*.yml
+inventory/*
 !inventory/example.yml
 __pycache__/
